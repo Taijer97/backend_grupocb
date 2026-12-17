@@ -1,0 +1,1773 @@
+[
+ {
+  "credit_id": 36428,
+  "comp": {
+   "id": 344627,
+   "origin": 695934,
+   "target": 706195,
+   "amount": "764.75"
+  },
+  "prev": {
+   "id": 699184,
+   "num": 13,
+   "amount": "799.13",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706195,
+   "num": 14,
+   "amount": "764.75",
+   "date": "2027-12-06"
+  },
+  "normal": "856.20",
+  "moved": "57.07"
+ },
+ {
+  "credit_id": 35663,
+  "comp": {
+   "id": 344628,
+   "origin": 680196,
+   "target": 706196,
+   "amount": "611.57"
+  },
+  "prev": {
+   "id": 699185,
+   "num": 13,
+   "amount": "32.19",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706196,
+   "num": 14,
+   "amount": "611.57",
+   "date": "2027-10-06"
+  },
+  "normal": "704.02",
+  "moved": "611.57"
+ },
+ {
+  "credit_id": 35926,
+  "comp": {
+   "id": 344629,
+   "origin": 686578,
+   "target": 706197,
+   "amount": "751.76"
+  },
+  "prev": {
+   "id": 699186,
+   "num": 18,
+   "amount": "222.72",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706197,
+   "num": 19,
+   "amount": "751.76",
+   "date": "2027-11-06"
+  },
+  "normal": "845.26",
+  "moved": "622.54"
+ },
+ {
+  "credit_id": 35242,
+  "comp": {
+   "id": 344630,
+   "origin": 671391,
+   "target": 706198,
+   "amount": "625.90"
+  },
+  "prev": {
+   "id": 699187,
+   "num": 13,
+   "amount": "488.91",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706198,
+   "num": 14,
+   "amount": "625.90",
+   "date": "2027-09-06"
+  },
+  "normal": "720.00",
+  "moved": "231.09"
+ },
+ {
+  "credit_id": 36044,
+  "comp": {
+   "id": 344631,
+   "origin": 688239,
+   "target": 706199,
+   "amount": "707.82"
+  },
+  "prev": {
+   "id": 699188,
+   "num": 14,
+   "amount": "447.11",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706199,
+   "num": 15,
+   "amount": "707.82",
+   "date": "2027-12-06"
+  },
+  "normal": "803.60",
+  "moved": "356.49"
+ },
+ {
+  "credit_id": 34438,
+  "comp": {
+   "id": 344632,
+   "origin": 654235,
+   "target": 706200,
+   "amount": "476.93"
+  },
+  "prev": {
+   "id": 699189,
+   "num": 18,
+   "amount": "96.62",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706200,
+   "num": 19,
+   "amount": "476.93",
+   "date": "2027-12-06"
+  },
+  "normal": "573.33",
+  "moved": "476.71"
+ },
+ {
+  "credit_id": 35153,
+  "comp": {
+   "id": 344633,
+   "origin": 670183,
+   "target": 706201,
+   "amount": "616.91"
+  },
+  "prev": {
+   "id": 699190,
+   "num": 16,
+   "amount": "329.84",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706201,
+   "num": 17,
+   "amount": "616.91",
+   "date": "2027-12-06"
+  },
+  "normal": "715.81",
+  "moved": "385.97"
+ },
+ {
+  "credit_id": 36398,
+  "comp": {
+   "id": 344635,
+   "origin": 695560,
+   "target": 706203,
+   "amount": "461.83"
+  },
+  "prev": {
+   "id": 699191,
+   "num": 12,
+   "amount": "421.62",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706203,
+   "num": 13,
+   "amount": "461.83",
+   "date": "2027-11-06"
+  },
+  "normal": "560.83",
+  "moved": "139.21"
+ },
+ {
+  "credit_id": 33743,
+  "comp": {
+   "id": 344636,
+   "origin": 638860,
+   "target": 706204,
+   "amount": "598.96"
+  },
+  "prev": {
+   "id": 699192,
+   "num": 13,
+   "amount": "29.06",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706204,
+   "num": 14,
+   "amount": "598.96",
+   "date": "2027-06-06"
+  },
+  "normal": "690.26",
+  "moved": "598.96"
+ },
+ {
+  "credit_id": 33061,
+  "comp": {
+   "id": 344638,
+   "origin": 623444,
+   "target": 706206,
+   "amount": "280.31"
+  },
+  "prev": {
+   "id": 699194,
+   "num": 28,
+   "amount": "225.94",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706206,
+   "num": 29,
+   "amount": "280.31",
+   "date": "2028-07-06"
+  },
+  "normal": "921.65",
+  "moved": "280.31"
+ },
+ {
+  "credit_id": 35929,
+  "comp": {
+   "id": 344639,
+   "origin": 686626,
+   "target": 706207,
+   "amount": "837.45"
+  },
+  "prev": {
+   "id": 699196,
+   "num": 13,
+   "amount": "206.80",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706207,
+   "num": 14,
+   "amount": "837.45",
+   "date": "2027-09-06"
+  },
+  "normal": "930.00",
+  "moved": "723.20"
+ },
+ {
+  "credit_id": 36103,
+  "comp": {
+   "id": 344640,
+   "origin": 689308,
+   "target": 706208,
+   "amount": "538.15"
+  },
+  "prev": {
+   "id": 699197,
+   "num": 14,
+   "amount": "379.64",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706208,
+   "num": 15,
+   "amount": "538.15",
+   "date": "2027-12-06"
+  },
+  "normal": "631.71",
+  "moved": "252.07"
+ },
+ {
+  "credit_id": 35159,
+  "comp": {
+   "id": 344641,
+   "origin": 670282,
+   "target": 706209,
+   "amount": "458.54"
+  },
+  "prev": {
+   "id": 699199,
+   "num": 18,
+   "amount": "488.54",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706209,
+   "num": 19,
+   "amount": "458.54",
+   "date": "2028-02-06"
+  },
+  "normal": "553.30",
+  "moved": "64.76"
+ },
+ {
+  "credit_id": 36566,
+  "comp": {
+   "id": 344642,
+   "origin": 698512,
+   "target": 706210,
+   "amount": "604.22"
+  },
+  "prev": {
+   "id": 699200,
+   "num": 11,
+   "amount": "183.75",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706210,
+   "num": 12,
+   "amount": "604.22",
+   "date": "2027-10-06"
+  },
+  "normal": "700.00",
+  "moved": "516.25"
+ },
+ {
+  "credit_id": 29933,
+  "comp": {
+   "id": 344644,
+   "origin": 623016,
+   "target": 706212,
+   "amount": "649.67"
+  },
+  "prev": {
+   "id": 699245,
+   "num": 28,
+   "amount": "659.68",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706212,
+   "num": 29,
+   "amount": "649.67",
+   "date": "2027-08-06"
+  },
+  "normal": "748.07",
+  "moved": "88.39"
+ },
+ {
+  "credit_id": 35486,
+  "comp": {
+   "id": 344645,
+   "origin": 674831,
+   "target": 706213,
+   "amount": "846.44"
+  },
+  "prev": {
+   "id": 699203,
+   "num": 14,
+   "amount": "707.69",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706213,
+   "num": 15,
+   "amount": "846.44",
+   "date": "2027-10-06"
+  },
+  "normal": "943.95",
+  "moved": "236.26"
+ },
+ {
+  "credit_id": 36805,
+  "comp": {
+   "id": 344646,
+   "origin": 704223,
+   "target": 706214,
+   "amount": "765.90"
+  },
+  "prev": {
+   "id": 704537,
+   "num": 13,
+   "amount": "750.49",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706214,
+   "num": 14,
+   "amount": "765.90",
+   "date": "2027-09-06"
+  },
+  "normal": "864.22",
+  "moved": "113.73"
+ },
+ {
+  "credit_id": 35661,
+  "comp": {
+   "id": 344649,
+   "origin": 680175,
+   "target": 706217,
+   "amount": "630.89"
+  },
+  "prev": {
+   "id": 699206,
+   "num": 11,
+   "amount": "492.48",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706217,
+   "num": 12,
+   "amount": "630.89",
+   "date": "2027-08-06"
+  },
+  "normal": "723.56",
+  "moved": "231.08"
+ },
+ {
+  "credit_id": 35179,
+  "comp": {
+   "id": 344650,
+   "origin": 670535,
+   "target": 706218,
+   "amount": "576.00"
+  },
+  "prev": {
+   "id": 675627,
+   "num": 13,
+   "amount": "622.64",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706218,
+   "num": 14,
+   "amount": "576.00",
+   "date": "2027-09-06"
+  },
+  "normal": "669.56",
+  "moved": "46.92"
+ },
+ {
+  "credit_id": 35151,
+  "comp": {
+   "id": 344652,
+   "origin": 670158,
+   "target": 706220,
+   "amount": "554.63"
+  },
+  "prev": {
+   "id": 696385,
+   "num": 15,
+   "amount": "194.30",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706220,
+   "num": 16,
+   "amount": "554.63",
+   "date": "2027-11-06"
+  },
+  "normal": "650.00",
+  "moved": "455.70"
+ },
+ {
+  "credit_id": 35642,
+  "comp": {
+   "id": 344653,
+   "origin": 679889,
+   "target": 706221,
+   "amount": "595.70"
+  },
+  "prev": {
+   "id": 683526,
+   "num": 12,
+   "amount": "641.19",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706221,
+   "num": 13,
+   "amount": "595.70",
+   "date": "2027-09-06"
+  },
+  "normal": "692.44",
+  "moved": "51.25"
+ },
+ {
+  "credit_id": 34801,
+  "comp": {
+   "id": 344654,
+   "origin": 662623,
+   "target": 706222,
+   "amount": "610.38"
+  },
+  "prev": {
+   "id": 699208,
+   "num": 14,
+   "amount": "699.86",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706222,
+   "num": 15,
+   "amount": "610.38",
+   "date": "2027-09-06"
+  },
+  "normal": "708.83",
+  "moved": "8.97"
+ },
+ {
+  "credit_id": 35264,
+  "comp": {
+   "id": 344655,
+   "origin": 671662,
+   "target": 706223,
+   "amount": "510.68"
+  },
+  "prev": {
+   "id": 683529,
+   "num": 15,
+   "amount": "110.00",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706223,
+   "num": 16,
+   "amount": "510.68",
+   "date": "2027-11-06"
+  },
+  "normal": "610.00",
+  "moved": "500.00"
+ },
+ {
+  "credit_id": 35935,
+  "comp": {
+   "id": 344657,
+   "origin": 686707,
+   "target": 706225,
+   "amount": "148.24"
+  },
+  "prev": {
+   "id": 699209,
+   "num": 17,
+   "amount": "176.61",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706225,
+   "num": 18,
+   "amount": "148.24",
+   "date": "2028-03-06"
+  },
+  "normal": "240.00",
+  "moved": "63.39"
+ },
+ {
+  "credit_id": 35672,
+  "comp": {
+   "id": 344658,
+   "origin": 680310,
+   "target": 706226,
+   "amount": "331.48"
+  },
+  "prev": {
+   "id": 699210,
+   "num": 19,
+   "amount": "369.08",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706226,
+   "num": 20,
+   "amount": "331.48",
+   "date": "2028-04-06"
+  },
+  "normal": "423.82",
+  "moved": "54.74"
+ },
+ {
+  "credit_id": 36348,
+  "comp": {
+   "id": 344659,
+   "origin": 693080,
+   "target": 706227,
+   "amount": "811.44"
+  },
+  "prev": {
+   "id": 699211,
+   "num": 11,
+   "amount": "560.98",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706227,
+   "num": 12,
+   "amount": "811.44",
+   "date": "2027-10-06"
+  },
+  "normal": "905.00",
+  "moved": "344.02"
+ },
+ {
+  "credit_id": 36470,
+  "comp": {
+   "id": 344660,
+   "origin": 696893,
+   "target": 706228,
+   "amount": "738.75"
+  },
+  "prev": {
+   "id": 699213,
+   "num": 12,
+   "amount": "753.74",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706228,
+   "num": 13,
+   "amount": "738.75",
+   "date": "2027-11-06"
+  },
+  "normal": "832.88",
+  "moved": "79.14"
+ },
+ {
+  "credit_id": 28259,
+  "comp": {
+   "id": 344661,
+   "origin": 634480,
+   "target": 706229,
+   "amount": "476.60"
+  },
+  "prev": {
+   "id": 699231,
+   "num": 28,
+   "amount": "122.57",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706229,
+   "num": 29,
+   "amount": "476.60",
+   "date": "2027-03-06"
+  },
+  "normal": "573.00",
+  "moved": "450.43"
+ },
+ {
+  "credit_id": 31095,
+  "comp": {
+   "id": 344662,
+   "origin": 632563,
+   "target": 706230,
+   "amount": "556.67"
+  },
+  "prev": {
+   "id": 699264,
+   "num": 25,
+   "amount": "196.15",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706230,
+   "num": 26,
+   "amount": "556.67",
+   "date": "2027-08-06"
+  },
+  "normal": "654.83",
+  "moved": "458.68"
+ },
+ {
+  "credit_id": 35959,
+  "comp": {
+   "id": 344663,
+   "origin": 687021,
+   "target": 706231,
+   "amount": "593.07"
+  },
+  "prev": {
+   "id": 699214,
+   "num": 15,
+   "amount": "498.10",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706231,
+   "num": 16,
+   "amount": "593.07",
+   "date": "2028-01-06"
+  },
+  "normal": "688.85",
+  "moved": "190.75"
+ },
+ {
+  "credit_id": 36468,
+  "comp": {
+   "id": 344665,
+   "origin": 696827,
+   "target": 706233,
+   "amount": "618.11"
+  },
+  "prev": {
+   "id": 699215,
+   "num": 17,
+   "amount": "574.76",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706233,
+   "num": 18,
+   "amount": "618.11",
+   "date": "2028-04-06"
+  },
+  "normal": "715.00",
+  "moved": "140.24"
+ },
+ {
+  "credit_id": 35162,
+  "comp": {
+   "id": 344666,
+   "origin": 670324,
+   "target": 706234,
+   "amount": "651.32"
+  },
+  "prev": {
+   "id": 699216,
+   "num": 13,
+   "amount": "427.29",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706234,
+   "num": 14,
+   "amount": "651.32",
+   "date": "2027-09-06"
+  },
+  "normal": "748.62",
+  "moved": "321.33"
+ },
+ {
+  "credit_id": 35966,
+  "comp": {
+   "id": 344667,
+   "origin": 687098,
+   "target": 706235,
+   "amount": "900.10"
+  },
+  "prev": {
+   "id": 699217,
+   "num": 13,
+   "amount": "330.16",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706235,
+   "num": 14,
+   "amount": "900.10",
+   "date": "2027-08-06"
+  },
+  "normal": "998.56",
+  "moved": "668.40"
+ },
+ {
+  "credit_id": 32692,
+  "comp": {
+   "id": 344668,
+   "origin": 614278,
+   "target": 706236,
+   "amount": "624.38"
+  },
+  "prev": {
+   "id": 699259,
+   "num": 20,
+   "amount": "681.21",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706236,
+   "num": 21,
+   "amount": "624.38",
+   "date": "2027-09-06"
+  },
+  "normal": "723.95",
+  "moved": "42.74"
+ },
+ {
+  "credit_id": 36583,
+  "comp": {
+   "id": 344670,
+   "origin": 698706,
+   "target": 706238,
+   "amount": "582.40"
+  },
+  "prev": {
+   "id": 699218,
+   "num": 12,
+   "amount": "529.76",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706238,
+   "num": 13,
+   "amount": "582.40",
+   "date": "2027-11-06"
+  },
+  "normal": "674.18",
+  "moved": "144.42"
+ },
+ {
+  "credit_id": 35960,
+  "comp": {
+   "id": 344672,
+   "origin": 687035,
+   "target": 706240,
+   "amount": "824.72"
+  },
+  "prev": {
+   "id": 699220,
+   "num": 13,
+   "amount": "858.65",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706240,
+   "num": 14,
+   "amount": "824.72",
+   "date": "2027-11-06"
+  },
+  "normal": "917.02",
+  "moved": "58.37"
+ },
+ {
+  "credit_id": 34144,
+  "comp": {
+   "id": 344673,
+   "origin": 647215,
+   "target": 706241,
+   "amount": "206.60"
+  },
+  "prev": {
+   "id": 699221,
+   "num": 16,
+   "amount": "277.10",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706241,
+   "num": 17,
+   "amount": "206.60",
+   "date": "2027-10-06"
+  },
+  "normal": "300.00",
+  "moved": "22.90"
+ },
+ {
+  "credit_id": 36047,
+  "comp": {
+   "id": 344676,
+   "origin": 688288,
+   "target": 706244,
+   "amount": "527.23"
+  },
+  "prev": {
+   "id": 699224,
+   "num": 16,
+   "amount": "228.96",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706244,
+   "num": 17,
+   "amount": "527.23",
+   "date": "2028-02-06"
+  },
+  "normal": "622.90",
+  "moved": "393.94"
+ },
+ {
+  "credit_id": 31598,
+  "comp": {
+   "id": 344677,
+   "origin": 586026,
+   "target": 706245,
+   "amount": "174.22"
+  },
+  "prev": {
+   "id": 666800,
+   "num": 22,
+   "amount": "511.10",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706245,
+   "num": 23,
+   "amount": "174.22",
+   "date": "2027-07-06"
+  },
+  "normal": "825.00",
+  "moved": "174.22"
+ },
+ {
+  "credit_id": 35953,
+  "comp": {
+   "id": 344678,
+   "origin": 686942,
+   "target": 706246,
+   "amount": "868.32"
+  },
+  "prev": {
+   "id": 699225,
+   "num": 16,
+   "amount": "372.27",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706246,
+   "num": 17,
+   "amount": "868.32",
+   "date": "2028-02-06"
+  },
+  "normal": "964.70",
+  "moved": "592.43"
+ },
+ {
+  "credit_id": 35043,
+  "comp": {
+   "id": 344679,
+   "origin": 666089,
+   "target": 706247,
+   "amount": "766.43"
+  },
+  "prev": {
+   "id": 702489,
+   "num": 14,
+   "amount": "115.98",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706247,
+   "num": 15,
+   "amount": "766.43",
+   "date": "2027-09-06"
+  },
+  "normal": "864.00",
+  "moved": "748.02"
+ },
+ {
+  "credit_id": 35972,
+  "comp": {
+   "id": 344680,
+   "origin": 687171,
+   "target": 706248,
+   "amount": "451.70"
+  },
+  "prev": {
+   "id": 699226,
+   "num": 12,
+   "amount": "58.55",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706248,
+   "num": 13,
+   "amount": "451.70",
+   "date": "2027-08-06"
+  },
+  "normal": "550.00",
+  "moved": "451.70"
+ },
+ {
+  "credit_id": 33282,
+  "comp": {
+   "id": 344681,
+   "origin": 628861,
+   "target": 706249,
+   "amount": "80.90"
+  },
+  "prev": {
+   "id": 684728,
+   "num": 18,
+   "amount": "193.64",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706249,
+   "num": 19,
+   "amount": "80.90",
+   "date": "2027-09-06"
+  },
+  "normal": "364.30",
+  "moved": "80.90"
+ },
+ {
+  "credit_id": 33191,
+  "comp": {
+   "id": 344682,
+   "origin": 627586,
+   "target": 706250,
+   "amount": "296.74"
+  },
+  "prev": {
+   "id": 699227,
+   "num": 15,
+   "amount": "335.85",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706250,
+   "num": 16,
+   "amount": "296.74",
+   "date": "2027-06-06"
+  },
+  "normal": "396.44",
+  "moved": "60.59"
+ },
+ {
+  "credit_id": 34909,
+  "comp": {
+   "id": 344685,
+   "origin": 664186,
+   "target": 706253,
+   "amount": "340.52"
+  },
+  "prev": {
+   "id": 692207,
+   "num": 18,
+   "amount": "408.07",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706253,
+   "num": 19,
+   "amount": "340.52",
+   "date": "2028-01-06"
+  },
+  "normal": "433.30",
+  "moved": "25.23"
+ },
+ {
+  "credit_id": 34152,
+  "comp": {
+   "id": 344686,
+   "origin": 647320,
+   "target": 706254,
+   "amount": "566.72"
+  },
+  "prev": {
+   "id": 699228,
+   "num": 16,
+   "amount": "138.04",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706254,
+   "num": 17,
+   "amount": "566.72",
+   "date": "2027-09-06"
+  },
+  "normal": "660.50",
+  "moved": "522.46"
+ },
+ {
+  "credit_id": 34151,
+  "comp": {
+   "id": 344687,
+   "origin": 647308,
+   "target": 706255,
+   "amount": "205.31"
+  },
+  "prev": {
+   "id": 699229,
+   "num": 18,
+   "amount": "265.50",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706255,
+   "num": 19,
+   "amount": "205.31",
+   "date": "2027-11-06"
+  },
+  "normal": "300.00",
+  "moved": "34.50"
+ },
+ {
+  "credit_id": 35157,
+  "comp": {
+   "id": 344688,
+   "origin": 670245,
+   "target": 706256,
+   "amount": "551.97"
+  },
+  "prev": {
+   "id": 699232,
+   "num": 21,
+   "amount": "271.21",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706256,
+   "num": 22,
+   "amount": "551.97",
+   "date": "2028-05-06"
+  },
+  "normal": "648.33",
+  "moved": "377.12"
+ },
+ {
+  "credit_id": 31381,
+  "comp": {
+   "id": 344689,
+   "origin": 582688,
+   "target": 706257,
+   "amount": "50.43"
+  },
+  "prev": {
+   "id": 585076,
+   "num": 13,
+   "amount": "310.31",
+   "upd_by": "JOSELIN PONCIANO CECILIO"
+  },
+  "new": {
+   "id": 706257,
+   "num": 14,
+   "amount": "50.43",
+   "date": "2026-09-06"
+  },
+  "normal": "350.00",
+  "moved": "39.69"
+ },
+ {
+  "credit_id": 36471,
+  "comp": {
+   "id": 344690,
+   "origin": 696904,
+   "target": 706258,
+   "amount": "455.52"
+  },
+  "prev": {
+   "id": 699233,
+   "num": 11,
+   "amount": "485.42",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706258,
+   "num": 12,
+   "amount": "455.52",
+   "date": "2027-10-06"
+  },
+  "normal": "553.11",
+  "moved": "67.69"
+ },
+ {
+  "credit_id": 36565,
+  "comp": {
+   "id": 344691,
+   "origin": 698500,
+   "target": 706259,
+   "amount": "613.44"
+  },
+  "prev": {
+   "id": 699234,
+   "num": 13,
+   "amount": "657.45",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706259,
+   "num": 14,
+   "amount": "613.44",
+   "date": "2027-12-06"
+  },
+  "normal": "711.78",
+  "moved": "54.33"
+ },
+ {
+  "credit_id": 33050,
+  "comp": {
+   "id": 344692,
+   "origin": 623269,
+   "target": 706260,
+   "amount": "7.24"
+  },
+  "prev": {
+   "id": 684705,
+   "num": 18,
+   "amount": "106.62",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706260,
+   "num": 19,
+   "amount": "7.24",
+   "date": "2027-09-06"
+  },
+  "normal": "106.67",
+  "moved": "0.05"
+ },
+ {
+  "credit_id": 35753,
+  "comp": {
+   "id": 344693,
+   "origin": 681422,
+   "target": 706261,
+   "amount": "720.95"
+  },
+  "prev": {
+   "id": 699235,
+   "num": 9,
+   "amount": "462.40",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706261,
+   "num": 10,
+   "amount": "720.95",
+   "date": "2027-06-06"
+  },
+  "normal": "812.42",
+  "moved": "350.02"
+ },
+ {
+  "credit_id": 35938,
+  "comp": {
+   "id": 344694,
+   "origin": 686742,
+   "target": 706262,
+   "amount": "685.68"
+  },
+  "prev": {
+   "id": 699236,
+   "num": 11,
+   "amount": "593.69",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706262,
+   "num": 12,
+   "amount": "685.68",
+   "date": "2027-09-06"
+  },
+  "normal": "778.66",
+  "moved": "184.97"
+ },
+ {
+  "credit_id": 35931,
+  "comp": {
+   "id": 344695,
+   "origin": 686648,
+   "target": 706263,
+   "amount": "779.03"
+  },
+  "prev": {
+   "id": 699237,
+   "num": 12,
+   "amount": "677.04",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706263,
+   "num": 13,
+   "amount": "779.03",
+   "date": "2027-10-06"
+  },
+  "normal": "872.60",
+  "moved": "195.56"
+ },
+ {
+  "credit_id": 34175,
+  "comp": {
+   "id": 344696,
+   "origin": 647669,
+   "target": 706264,
+   "amount": "561.02"
+  },
+  "prev": {
+   "id": 699239,
+   "num": 16,
+   "amount": "633.62",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706264,
+   "num": 17,
+   "amount": "561.02",
+   "date": "2027-09-06"
+  },
+  "normal": "656.90",
+  "moved": "23.28"
+ },
+ {
+  "credit_id": 33908,
+  "comp": {
+   "id": 344697,
+   "origin": 641233,
+   "target": 706265,
+   "amount": "608.53"
+  },
+  "prev": {
+   "id": 699240,
+   "num": 27,
+   "amount": "654.38",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706265,
+   "num": 28,
+   "amount": "608.53",
+   "date": "2028-07-06"
+  },
+  "normal": "705.00",
+  "moved": "50.62"
+ },
+ {
+  "credit_id": 35923,
+  "comp": {
+   "id": 344698,
+   "origin": 686536,
+   "target": 706266,
+   "amount": "768.63"
+  },
+  "prev": {
+   "id": 699241,
+   "num": 17,
+   "amount": "27.42",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706266,
+   "num": 18,
+   "amount": "768.63",
+   "date": "2027-10-06"
+  },
+  "normal": "866.50",
+  "moved": "768.63"
+ },
+ {
+  "credit_id": 33235,
+  "comp": {
+   "id": 344699,
+   "origin": 628167,
+   "target": 706267,
+   "amount": "533.09"
+  },
+  "prev": {
+   "id": 699242,
+   "num": 20,
+   "amount": "555.11",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706267,
+   "num": 21,
+   "amount": "533.09",
+   "date": "2027-11-06"
+  },
+  "normal": "631.54",
+  "moved": "76.43"
+ },
+ {
+  "credit_id": 34907,
+  "comp": {
+   "id": 344700,
+   "origin": 664158,
+   "target": 706268,
+   "amount": "460.65"
+  },
+  "prev": {
+   "id": 699243,
+   "num": 17,
+   "amount": "82.17",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706268,
+   "num": 18,
+   "amount": "460.65",
+   "date": "2027-12-06"
+  },
+  "normal": "560.00",
+  "moved": "460.65"
+ },
+ {
+  "credit_id": 36159,
+  "comp": {
+   "id": 344701,
+   "origin": 690099,
+   "target": 706269,
+   "amount": "549.92"
+  },
+  "prev": {
+   "id": 699244,
+   "num": 14,
+   "amount": "148.02",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706269,
+   "num": 15,
+   "amount": "549.92",
+   "date": "2027-12-06"
+  },
+  "normal": "641.90",
+  "moved": "493.88"
+ },
+ {
+  "credit_id": 34282,
+  "comp": {
+   "id": 344702,
+   "origin": 649222,
+   "target": 706270,
+   "amount": "722.50"
+  },
+  "prev": {
+   "id": 699247,
+   "num": 13,
+   "amount": "46.72",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706270,
+   "num": 14,
+   "amount": "722.50",
+   "date": "2027-06-06"
+  },
+  "normal": "816.00",
+  "moved": "722.50"
+ },
+ {
+  "credit_id": 35398,
+  "comp": {
+   "id": 344703,
+   "origin": 673557,
+   "target": 706271,
+   "amount": "405.22"
+  },
+  "prev": {
+   "id": 699246,
+   "num": 13,
+   "amount": "469.25",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706271,
+   "num": 14,
+   "amount": "405.22",
+   "date": "2027-08-06"
+  },
+  "normal": "500.00",
+  "moved": "30.75"
+ },
+ {
+  "credit_id": 33069,
+  "comp": {
+   "id": 344704,
+   "origin": 623567,
+   "target": 706272,
+   "amount": "615.67"
+  },
+  "prev": {
+   "id": 702500,
+   "num": 20,
+   "amount": "27.28",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706272,
+   "num": 21,
+   "amount": "615.67",
+   "date": "2027-11-06"
+  },
+  "normal": "711.37",
+  "moved": "615.67"
+ },
+ {
+  "credit_id": 33616,
+  "comp": {
+   "id": 344705,
+   "origin": 637079,
+   "target": 706273,
+   "amount": "420.99"
+  },
+  "prev": {
+   "id": 699249,
+   "num": 19,
+   "amount": "130.48",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706273,
+   "num": 20,
+   "amount": "420.99",
+   "date": "2027-11-06"
+  },
+  "normal": "516.66",
+  "moved": "386.18"
+ },
+ {
+  "credit_id": 33620,
+  "comp": {
+   "id": 344706,
+   "origin": 637138,
+   "target": 706274,
+   "amount": "445.88"
+  },
+  "prev": {
+   "id": 702463,
+   "num": 21,
+   "amount": "30.26",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706274,
+   "num": 22,
+   "amount": "445.88",
+   "date": "2028-01-06"
+  },
+  "normal": "542.31",
+  "moved": "445.88"
+ },
+ {
+  "credit_id": 35668,
+  "comp": {
+   "id": 344707,
+   "origin": 680259,
+   "target": 706275,
+   "amount": "398.48"
+  },
+  "prev": {
+   "id": 699250,
+   "num": 15,
+   "amount": "279.37",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706275,
+   "num": 16,
+   "amount": "398.48",
+   "date": "2027-12-06"
+  },
+  "normal": "496.05",
+  "moved": "216.68"
+ },
+ {
+  "credit_id": 36417,
+  "comp": {
+   "id": 344711,
+   "origin": 695807,
+   "target": 706279,
+   "amount": "741.02"
+  },
+  "prev": {
+   "id": 699254,
+   "num": 10,
+   "amount": "769.17",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706279,
+   "num": 11,
+   "amount": "741.02",
+   "date": "2027-09-06"
+  },
+  "normal": "833.37",
+  "moved": "64.20"
+ },
+ {
+  "credit_id": 36413,
+  "comp": {
+   "id": 344712,
+   "origin": 695763,
+   "target": 706280,
+   "amount": "773.61"
+  },
+  "prev": {
+   "id": 699255,
+   "num": 11,
+   "amount": "791.59",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706280,
+   "num": 12,
+   "amount": "773.61",
+   "date": "2027-10-06"
+  },
+  "normal": "867.20",
+  "moved": "75.61"
+ },
+ {
+  "credit_id": 36814,
+  "comp": {
+   "id": 344714,
+   "origin": 704347,
+   "target": 706282,
+   "amount": "880.89"
+  },
+  "prev": {
+   "id": 704462,
+   "num": 11,
+   "amount": "581.45",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706282,
+   "num": 12,
+   "amount": "880.89",
+   "date": "2027-10-06"
+  },
+  "normal": "976.78",
+  "moved": "395.33"
+ },
+ {
+  "credit_id": 35648,
+  "comp": {
+   "id": 344715,
+   "origin": 679967,
+   "target": 706283,
+   "amount": "571.28"
+  },
+  "prev": {
+   "id": 702504,
+   "num": 14,
+   "amount": "266.13",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706283,
+   "num": 15,
+   "amount": "571.28",
+   "date": "2027-11-06"
+  },
+  "normal": "667.41",
+  "moved": "401.28"
+ },
+ {
+  "credit_id": 34111,
+  "comp": {
+   "id": 344716,
+   "origin": 646716,
+   "target": 706284,
+   "amount": "682.60"
+  },
+  "prev": {
+   "id": 699258,
+   "num": 20,
+   "amount": "365.96",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706284,
+   "num": 21,
+   "amount": "682.60",
+   "date": "2028-01-06"
+  },
+  "normal": "780.00",
+  "moved": "414.04"
+ },
+ {
+  "credit_id": 35643,
+  "comp": {
+   "id": 344718,
+   "origin": 679900,
+   "target": 706286,
+   "amount": "413.24"
+  },
+  "prev": {
+   "id": 699260,
+   "num": 14,
+   "amount": "167.64",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706286,
+   "num": 15,
+   "amount": "413.24",
+   "date": "2027-11-06"
+  },
+  "normal": "504.88",
+  "moved": "337.24"
+ },
+ {
+  "credit_id": 34521,
+  "comp": {
+   "id": 344719,
+   "origin": 655687,
+   "target": 706287,
+   "amount": "515.97"
+  },
+  "prev": {
+   "id": 699261,
+   "num": 15,
+   "amount": "142.53",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706287,
+   "num": 16,
+   "amount": "515.97",
+   "date": "2027-09-06"
+  },
+  "normal": "608.81",
+  "moved": "466.28"
+ },
+ {
+  "credit_id": 32655,
+  "comp": {
+   "id": 344721,
+   "origin": 613572,
+   "target": 706289,
+   "amount": "469.33"
+  },
+  "prev": {
+   "id": 699238,
+   "num": 19,
+   "amount": "476.68",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706289,
+   "num": 20,
+   "amount": "469.33",
+   "date": "2027-08-06"
+  },
+  "normal": "564.08",
+  "moved": "87.40"
+ },
+ {
+  "credit_id": 36032,
+  "comp": {
+   "id": 344723,
+   "origin": 688058,
+   "target": 706291,
+   "amount": "563.18"
+  },
+  "prev": {
+   "id": 699262,
+   "num": 17,
+   "amount": "339.76",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706291,
+   "num": 18,
+   "amount": "563.18",
+   "date": "2028-03-06"
+  },
+  "normal": "658.13",
+  "moved": "318.37"
+ },
+ {
+  "credit_id": 35726,
+  "comp": {
+   "id": 344724,
+   "origin": 681023,
+   "target": 706292,
+   "amount": "738.26"
+  },
+  "prev": {
+   "id": 699265,
+   "num": 13,
+   "amount": "42.50",
+   "upd_by": "SINCRONIZADO WEB"
+  },
+  "new": {
+   "id": 706292,
+   "num": 14,
+   "amount": "738.26",
+   "date": "2027-10-06"
+  },
+  "normal": "834.36",
+  "moved": "738.26"
+ }
+]

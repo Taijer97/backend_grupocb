@@ -1,0 +1,181 @@
+"""Roles y permisos del sistema anterior aplicados a la API.
+
+- Un usuario tiene accesos (tienda + rol); sus permisos son la unión de los de sus roles activos.
+- El rol «Administrador» puede todo, siempre (así nadie deja al sistema sin administrador).
+- Cada pantalla es una fila de `userinterface`; las acciones son ver / agregar / editar / eliminar.
+- Las escrituras de cada módulo y toda la sección de Administración exigen el permiso de su pantalla.
+  Las consultas de datos de referencia (listas para formularios) quedan abiertas a cualquier usuario
+  que haya iniciado sesión; el menú ya oculta las pantallas sin permiso de ver.
+"""
+
+from dataclasses import dataclass, field
+
+from fastapi import Depends, HTTPException, Request, status
+from fastapi.security import HTTPAuthorizationCredentials
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.database import get_db
+from app.models import Access, Permission, Profile, UserInterface
+from app.security import bearer, get_current_user
+
+ADMIN_ROLE = "Administrador"
+ACTIONS = ("view", "add", "edit", "delete")
+ACTION_LABEL = {"view": "ver", "add": "agregar", "edit": "editar", "delete": "eliminar"}
+
+# Pantallas (id de userinterface, los mismos del sistema anterior)
+UI = {
+    "categorias": 4, "productos": 5, "fabricantes": 7,
+    "compras": 9, "stock_compras": 10, "proveedores": 11, "movimientos": 37,
+    "ventas": 13, "creditos": 14, "contrato": 33, "venta_boleta": 31, "venta_factura": 32,
+    "docentes": 16, "instituciones": 17,
+    "registros_eliminados": 30, "importar": 40, "menu_inicio": 2, "comisiones": 60, "usuarios": 21, "roles": 27, "permisos": 29, "convenios": 34,
+    "tiendas_admin": 25, "almacenes_admin": 26,
+    "procesar_pagos": 24, "rep_por_cobrar": 23, "periodos": 39,
+    "stock_almacenes": 35, "stock_tiendas": 36, "monitoreo": 38,
+    "prestamos": 48, "prestamos_pagos": 49, "prestamos_cobro": 49, "prestamos_deuda": 52, "prestamos_aplazamiento": 53,
+}
+ADMIN_SCREENS = (UI["usuarios"], UI["roles"], UI["permisos"], UI["convenios"], UI["registros_eliminados"])
+
+
+@dataclass
+class UserPerms:
+    is_admin: bool = False
+    roles: list[str] = field(default_factory=list)
+    screens: dict[int, set[str]] = field(default_factory=dict)  # pantalla → acciones permitidas
+
+    def allows(self, screens: tuple[int, ...], action: str) -> bool:
+        return self.is_admin or any(action in self.screens.get(s, ()) for s in screens)
+
+
+def user_perms(db: Session, employee_id: int) -> UserPerms:
+    roles = db.execute(
+        select(Profile.id, Profile.name).join(Access, Access.profile_id == Profile.id)
+        .where(Access.employee_id == employee_id, Access.active.is_(True)).distinct()
+    ).all()
+    perms = UserPerms(roles=sorted({name for _, name in roles}))
+    perms.is_admin = ADMIN_ROLE in perms.roles
+    ids = [rid for rid, _ in roles]
+    if ids and not perms.is_admin:
+        for p in db.scalars(select(Permission).where(Permission.profile_id.in_(ids))):
+            acts = perms.screens.setdefault(p.ui_id, set())
+            acts.update(a for a in ACTIONS if getattr(p, a))
+    return perms
+
+
+# (método, ruta) → (pantallas, acción). Basta con tener la acción en una de las pantallas.
+_A = "/api/admin"
+RULES: dict[tuple[str, str], tuple[tuple[int, ...], str]] = {
+    # Catálogo
+    ("POST", "/api/categories"): ((UI["categorias"],), "add"),
+    ("PUT", "/api/categories/{category_id}"): ((UI["categorias"],), "edit"),
+    ("DELETE", "/api/categories/{category_id}"): ((UI["categorias"],), "delete"),
+    ("POST", "/api/products"): ((UI["productos"],), "add"),
+    ("PUT", "/api/products/{product_id}"): ((UI["productos"],), "edit"),
+    ("DELETE", "/api/products/{product_id}"): ((UI["productos"],), "delete"),
+    ("POST", "/api/manufacturers"): ((UI["fabricantes"],), "add"),
+    ("PUT", "/api/manufacturers/{manufacturer_id}"): ((UI["fabricantes"],), "edit"),
+    ("DELETE", "/api/manufacturers/{manufacturer_id}"): ((UI["fabricantes"],), "delete"),
+    # Compras
+    ("POST", "/api/buys"): ((UI["compras"],), "add"),
+    ("POST", "/api/buys/{buy_id}/reverse"): ((UI["compras"],), "delete"),
+    ("POST", "/api/suppliers"): ((UI["proveedores"],), "add"),
+    ("PUT", "/api/suppliers/{supplier_id}"): ((UI["proveedores"],), "edit"),
+    ("DELETE", "/api/suppliers/{supplier_id}"): ((UI["proveedores"],), "delete"),
+    ("POST", "/api/transfers"): ((UI["movimientos"],), "add"),
+    # Créditos
+    ("POST", "/api/contracts"): ((UI["contrato"],), "add"),
+    ("POST", "/api/sales"): ((UI["venta_boleta"], UI["venta_factura"]), "add"),
+    ("POST", "/api/credits/{credit_id}/delete"): ((UI["creditos"],), "delete"),
+    # Stock
+    ("POST", "/api/locations/warehouses"): ((UI["stock_almacenes"], UI["almacenes_admin"]), "add"),
+    ("PUT", "/api/locations/warehouses/{warehouse_id}"): ((UI["stock_almacenes"], UI["almacenes_admin"]), "edit"),
+    ("POST", "/api/locations/stores"): ((UI["stock_tiendas"], UI["tiendas_admin"]), "add"),
+    ("PUT", "/api/locations/stores/{store_id}"): ((UI["stock_tiendas"], UI["tiendas_admin"]), "edit"),
+    # Cobranzas
+    ("POST", "/api/collections/process"): ((UI["procesar_pagos"],), "add"),
+    ("POST", "/api/collections/import-ugel"): ((UI["procesar_pagos"],), "add"),
+    ("POST", "/api/collections/process-report.xlsx"): ((UI["procesar_pagos"],), "view"),
+    ("POST", "/api/deduction-batches"): ((UI["periodos"],), "add"),
+    ("POST", "/api/deduction-batches/{batch_id}/refresh"): ((UI["periodos"],), "edit"),
+    ("POST", "/api/deduction-batches/{batch_id}/close"): ((UI["periodos"],), "edit"),
+    ("DELETE", "/api/deduction-batches/{batch_id}"): ((UI["periodos"],), "delete"),
+    # Préstamos personales (consulta)
+    ("GET", "/api/ploans"): ((UI["prestamos"],), "view"),
+    ("GET", "/api/ploans/summary"): ((UI["prestamos"],), "view"),
+    ("GET", "/api/ploans/{loan_id}"): ((UI["prestamos"], UI["prestamos_pagos"]), "view"),
+    ("GET", "/api/ploans/payments"): ((UI["prestamos_pagos"],), "view"),
+    ("GET", "/api/ploans/customer/{customer_id}"): ((UI["prestamos"],), "add"),
+    ("POST", "/api/ploans/quote"): ((UI["prestamos"],), "view"),
+    ("POST", "/api/ploans"): ((UI["prestamos"],), "add"),
+    ("POST", "/api/ploans/{loan_id}/delete"): ((UI["prestamos"],), "delete"),
+    ("GET", "/api/ploans/collect/pending"): ((UI["prestamos_cobro"],), "view"),
+    ("POST", "/api/ploans/collect/process"): ((UI["prestamos_cobro"],), "add"),
+    ("POST", "/api/ploans/collect/import-ugel"): ((UI["prestamos_cobro"],), "add"),
+    ("POST", "/api/ploans/collect/process-report.xlsx"): ((UI["prestamos_cobro"],), "view"),
+    ("POST", "/api/ploans/{loan_id}/approve"): ((UI["prestamos"],), "edit"),
+    ("POST", "/api/ploans/{loan_id}/reject"): ((UI["prestamos"],), "edit"),
+    # Base de datos
+    ("POST", "/api/teachers"): ((UI["docentes"],), "add"),
+    ("PUT", "/api/teachers/{customer_id}"): ((UI["docentes"],), "edit"),
+    ("DELETE", "/api/teachers/{customer_id}"): ((UI["docentes"],), "delete"),
+    ("POST", "/api/workcenters"): ((UI["instituciones"],), "add"),
+    ("PUT", "/api/workcenters/{wc_id}"): ((UI["instituciones"],), "edit"),
+    ("DELETE", "/api/workcenters/{wc_id}"): ((UI["instituciones"],), "delete"),
+    # Administración
+    ("GET", f"{_A}/summary"): (ADMIN_SCREENS, "view"),
+    ("GET", f"{_A}/users"): ((UI["usuarios"],), "view"),
+    ("GET", f"{_A}/users/{{user_id}}"): ((UI["usuarios"],), "view"),
+    ("POST", f"{_A}/users"): ((UI["usuarios"],), "add"),
+    ("PUT", f"{_A}/users/{{user_id}}"): ((UI["usuarios"],), "edit"),
+    ("PUT", f"{_A}/users/{{user_id}}/password"): ((UI["usuarios"],), "edit"),
+    ("PUT", f"{_A}/users/{{user_id}}/access"): ((UI["usuarios"],), "edit"),
+    ("GET", f"{_A}/roles"): ((UI["roles"], UI["permisos"], UI["usuarios"]), "view"),
+    ("POST", f"{_A}/roles"): ((UI["roles"],), "add"),
+    ("PUT", f"{_A}/roles/{{role_id}}"): ((UI["roles"],), "edit"),
+    ("DELETE", f"{_A}/roles/{{role_id}}"): ((UI["roles"],), "delete"),
+    ("GET", f"{_A}/screens"): ((UI["permisos"], UI["roles"]), "view"),
+    ("GET", f"{_A}/roles/{{role_id}}/permissions"): ((UI["permisos"], UI["roles"]), "view"),
+    ("PUT", f"{_A}/roles/{{role_id}}/permissions"): ((UI["permisos"],), "edit"),
+    ("GET", f"{_A}/agreements"): ((UI["convenios"],), "view"),
+    ("POST", f"{_A}/agreements"): ((UI["convenios"],), "add"),
+    ("PUT", f"{_A}/agreements/{{agreement_id}}"): ((UI["convenios"],), "edit"),
+    ("GET", f"{_A}/import/stats"): ((UI["importar"],), "view"),
+    ("GET", f"{_A}/import/{{kind}}/format.csv"): ((UI["importar"],), "view"),
+    ("POST", f"{_A}/import/{{kind}}/preview"): ((UI["importar"],), "add"),
+    ("POST", f"{_A}/import/{{kind}}"): ((UI["importar"],), "add"),
+    ("GET", f"{_A}/menu"): ((UI["menu_inicio"],), "view"),
+    ("PUT", f"{_A}/menu"): ((UI["menu_inicio"],), "edit"),
+    ("GET", f"{_A}/occasions"): ((UI["menu_inicio"],), "view"),
+    ("PUT", f"{_A}/occasions"): ((UI["menu_inicio"],), "edit"),
+    ("GET", "/api/icm/workers"): ((UI["comisiones"],), "view"),
+    ("GET", "/api/icm/summary"): ((UI["comisiones"],), "view"),
+    ("GET", "/api/icm/workers/{worker_id}/statement"): ((UI["comisiones"],), "view"),
+    ("GET", "/api/icm/workers/{worker_id}/statement.xlsx"): ((UI["comisiones"],), "view"),
+    ("GET", "/api/icm/rules"): ((UI["comisiones"],), "view"),
+    ("PUT", "/api/icm/rules"): ((UI["comisiones"],), "edit"),
+    ("GET", f"{_A}/deleted"): ((UI["registros_eliminados"],), "view"),
+    ("GET", f"{_A}/deletion-requests"): ((UI["registros_eliminados"],), "view"),
+    ("POST", f"{_A}/deletion-requests/{{request_id}}/approve"): ((UI["registros_eliminados"],), "delete"),
+    ("POST", f"{_A}/deletion-requests/{{request_id}}/reject"): ((UI["registros_eliminados"],), "delete"),
+}
+
+
+def enforce_permissions(
+    request: Request,
+    creds: HTTPAuthorizationCredentials | None = Depends(bearer),
+    db: Session = Depends(get_db),
+) -> None:
+    """Dependencia global: si la ruta tiene regla, exige el permiso de su pantalla."""
+    path = getattr(request.scope.get("route"), "path", "") or ""
+    if not path.startswith("/api/"):  # según la versión de FastAPI, la ruta llega sin el prefijo /api del include
+        path = "/api" + path
+    rule = RULES.get((request.method, path))
+    if rule is None:
+        return
+    screens, action = rule
+    user = get_current_user(creds, db)
+    if not user_perms(db, user.id).allows(screens, action):
+        name = db.scalar(select(UserInterface.name).where(UserInterface.id == screens[0])) or "esta pantalla"
+        raise HTTPException(status.HTTP_403_FORBIDDEN,
+                            f"Tu rol no tiene permiso para {ACTION_LABEL[action]} en «{name}». Pide a un administrador que te lo dé.")

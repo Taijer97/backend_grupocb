@@ -1,0 +1,112 @@
+"""Tienda designada de cada usuario: solo ve artículos (stock), ventas y créditos de esa tienda.
+
+- Puede cambiar entre las tiendas que tiene asignadas en «access»; arranca en la principal (is_default).
+- Los roles Administrador y Adm. General ven todas las tiendas (o eligen una para trabajar).
+- La elección se guarda en el servidor (user_preference «store»), así vale en todas sus pestañas y equipos.
+"""
+
+from fastapi import Depends, HTTPException, status
+from pydantic import BaseModel
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.database import get_db
+from app.models import Access, Employee, Store, UserPreference
+from app.permissions import user_perms
+from app.security import get_current_user
+
+FULL_ACCESS_ROLES = {"Administrador", "Adm. General"}
+PREF = "store"
+
+
+class StoreOption(BaseModel):
+    id: int
+    name: str
+    is_default: bool = False
+
+
+class StoreScopeOut(BaseModel):
+    stores: list[StoreOption]
+    active: int | None  # None: todas las tiendas (solo quien puede ver todas)
+    can_all: bool
+
+
+def can_see_all(db: Session, user: Employee) -> bool:
+    p = user_perms(db, user.id)
+    return p.is_admin or bool(FULL_ACCESS_ROLES & set(p.roles))
+
+
+def assigned_stores(db: Session, user: Employee) -> list[StoreOption]:
+    rows = db.execute(
+        select(Store.id, Store.name, Access.is_default).join(Store, Store.id == Access.store_id)
+        .where(Access.employee_id == user.id, Access.active.is_not(False), Store.active.is_(True))
+        .order_by(Access.is_default.desc(), Store.name)
+    ).all()
+    seen: dict[int, StoreOption] = {}
+    for sid, name, d in rows:
+        if sid not in seen:
+            seen[sid] = StoreOption(id=sid, name=name, is_default=bool(d))
+        elif d:
+            seen[sid].is_default = True
+    return sorted(seen.values(), key=lambda s: (not s.is_default, s.name))
+
+
+def _saved(db: Session, user: Employee) -> str | None:
+    pref = db.get(UserPreference, (user.id, PREF))
+    return pref.value_json if pref else None
+
+
+def scope_info(db: Session, user: Employee) -> StoreScopeOut:
+    full = can_see_all(db, user)
+    stores = (
+        [StoreOption(id=s.id, name=s.name, is_default=False) for s in
+         db.scalars(select(Store).where(Store.active.is_(True)).order_by(Store.name))]
+        if full else assigned_stores(db, user)
+    )
+    if full:
+        for s in assigned_stores(db, user):
+            for o in stores:
+                if o.id == s.id:
+                    o.is_default = s.is_default
+    saved = _saved(db, user)
+    ids = {s.id for s in stores}
+    if saved is not None and saved.isdigit() and int(saved) in ids:
+        active: int | None = int(saved)
+    elif full:
+        active = None  # por defecto ve todas
+    else:
+        active = stores[0].id if stores else -1  # sin tiendas asignadas: no ve nada
+    return StoreScopeOut(stores=stores, active=active, can_all=full)
+
+
+def store_scope(db: Session = Depends(get_db), user: Employee = Depends(get_current_user)) -> int | None:
+    """Tienda a la que se limita lo que ve el usuario; None = todas."""
+    return scope_info(db, user).active
+
+
+def set_active_store(db: Session, user: Employee, store_id: int | None) -> StoreScopeOut:
+    info = scope_info(db, user)
+    if store_id is None and not info.can_all:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Solo un administrador puede ver todas las tiendas.")
+    if store_id is not None and store_id not in {s.id for s in info.stores}:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "No tienes acceso a esa tienda.")
+    from datetime import datetime
+    pref = db.get(UserPreference, (user.id, PREF))
+    if pref is None:
+        pref = UserPreference(employee_id=user.id, key=PREF)
+        db.add(pref)
+    pref.value_json = "" if store_id is None else str(store_id)
+    pref.upd_time = datetime.now()
+    db.commit()
+    return scope_info(db, user)
+
+
+def scoped(requested: int | None, scope: int | None) -> int | None:
+    """Filtro de tienda que se aplica: el pedido si ve todas, si no, siempre su tienda."""
+    return requested if scope is None else scope
+
+
+def check_store(store_id: int | None, scope: int | None, what: str = "registro") -> None:
+    """404 si el registro es de otra tienda (como si no existiera para este usuario)."""
+    if scope is not None and store_id != scope:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"{what[:1].upper()}{what[1:]} de otra tienda")

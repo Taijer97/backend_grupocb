@@ -1,0 +1,132 @@
+import logging
+from contextlib import asynccontextmanager
+
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+from app.config import get_settings
+from app.database import Base, engine
+from app.permissions import enforce_permissions
+from app.realtime import invalidation_for, realtime
+from app.routers import icm, importing, live, menu_config, occasions, ploans, trace
+from app.routers import admin, analytics, auth, buys, categories, collections, deductions, lookups, locations_admin, monitoring, people, manufacturers, products, stock, suppliers, transfers, credits, contracts
+
+settings = get_settings()
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    if settings.dev_login_password and settings.app_env not in ("development", "test"):
+        logging.getLogger("gnsis.auth").warning(
+            "DEV_LOGIN_PASSWORD está definido pero APP_ENV=%r: el acceso de desarrollo queda DESACTIVADO.", settings.app_env)
+    if settings.dev_login_enabled:
+        logging.getLogger("gnsis.auth").warning(
+            "Acceso de desarrollo ACTIVO para %r (APP_ENV=development). No usar en producción.", settings.dev_login_user)
+    # Solo con SQLite local se crean tablas automáticamente. Con MySQL (base existente)
+    # nunca se modifica el esquema al arrancar.
+    if engine.dialect.name == "sqlite":
+        Base.metadata.create_all(engine)
+        _add_missing_sqlite_columns()
+    await realtime.start()
+    yield
+    await realtime.stop()
+
+
+def _add_missing_sqlite_columns() -> None:
+    """Base de demo SQLite creada con una versión anterior: agrega las columnas nuevas de los modelos (sin datos)."""
+    from sqlalchemy import inspect, text
+
+    insp = inspect(engine)
+    with engine.begin() as conn:
+        for table in Base.metadata.sorted_tables:
+            if not insp.has_table(table.name):
+                continue
+            have = {c["name"] for c in insp.get_columns(table.name)}
+            for col in table.columns:
+                if col.name not in have:
+                    conn.execute(text(f'ALTER TABLE "{table.name}" ADD COLUMN "{col.name}" {col.type.compile(engine.dialect)}'))
+                    logging.getLogger("gnsis").info("SQLite: columna agregada %s.%s", table.name, col.name)
+
+
+app = FastAPI(
+    title=f"{settings.app_name} API",
+    version="0.1.0",
+    docs_url="/api/docs",
+    openapi_url="/api/openapi.json",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origin_list,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.middleware("http")
+async def no_store(request: Request, call_next):
+    """Las respuestas de la API traen datos personales (DNI, montos, planillas): el navegador no debe
+    guardarlas en su caché de disco ni reutilizarlas para otro usuario del mismo equipo.
+    La caché rápida la maneja la aplicación en memoria (y solo datos de catálogo, ver frontend/src/lib/cache.ts)."""
+    response = await call_next(request)
+    if request.url.path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store, private")
+        response.headers.setdefault("Pragma", "no-cache")
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    return response
+
+
+@app.middleware("http")
+async def publish_changes(request: Request, call_next):
+    """Después de cada escritura correcta avisa a las pantallas abiertas qué consultas deben refrescar."""
+    response = await call_next(request)
+    if request.method in ("POST", "PUT", "PATCH", "DELETE") and response.status_code < 400:
+        found = invalidation_for(request.url.path)
+        if found and found[0]:
+            by_id = None
+            auth = request.headers.get("authorization", "")
+            if auth.lower().startswith("bearer "):
+                try:
+                    import jwt
+                    by_id = int(jwt.decode(auth[7:], settings.jwt_secret, algorithms=[settings.jwt_algorithm])["sub"])
+                except Exception:  # noqa: BLE001
+                    pass
+            realtime.invalidate(found[0], by_id=by_id, cache=found[1])
+    return response
+
+
+@app.exception_handler(HTTPException)
+async def http_error(_: Request, exc: HTTPException):
+    return JSONResponse({"success": False, "message": exc.detail}, status_code=exc.status_code, headers=exc.headers)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(_: Request, exc: RequestValidationError):
+    errors = [{"field": ".".join(str(p) for p in e["loc"][1:]), "message": e["msg"]} for e in exc.errors()]
+    return JSONResponse({"success": False, "message": "Datos inválidos", "errors": errors}, status_code=422)
+
+
+@app.get("/api/health")
+def health():
+    return {"success": True, "data": {"status": "ok", "realtime": realtime.mode, "connections": len(realtime.sockets)}}
+
+
+@app.get("/api/config")
+def public_config():
+    return {"success": True, "data": {"app_name": settings.app_name, "company_name": settings.company_name, "tax_igv": settings.tax_igv}}
+
+
+for r in (admin.router, analytics.router, auth.router, categories.router, manufacturers.router, products.router, lookups.router, suppliers.router, buys.router, stock.router, transfers.router, credits.router, contracts.router, collections.router, deductions.router, monitoring.router, locations_admin.router, people.router):
+    app.include_router(r, prefix="/api", dependencies=[Depends(enforce_permissions)])
+app.include_router(live.router, prefix="/api")
+app.include_router(trace.router, prefix="/api", dependencies=[Depends(enforce_permissions)])
+app.include_router(importing.router, prefix="/api", dependencies=[Depends(enforce_permissions)])
+app.include_router(menu_config.router, prefix="/api", dependencies=[Depends(enforce_permissions)])
+app.include_router(occasions.router, prefix="/api", dependencies=[Depends(enforce_permissions)])
+app.include_router(icm.router, prefix="/api", dependencies=[Depends(enforce_permissions)])
+app.include_router(collections.loan_router, prefix="/api", dependencies=[Depends(enforce_permissions)])  # antes que /ploans/{id}
+app.include_router(ploans.router, prefix="/api", dependencies=[Depends(enforce_permissions)])
