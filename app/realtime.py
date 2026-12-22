@@ -322,7 +322,7 @@ INVALIDATION: list[tuple[str, list[str], list[str]]] = [
     ("/api/teachers", ["teachers", "teacher", "customer-search"], []),
     ("/api/workcenters", ["workcenters", "teachers"], []),
     ("/api/expense-categories", ["expense-categories"], []),
-    ("/api/expenses", ["expenses", "expense-report"], []),
+    ("/api/expenses", ["expenses", "expense-report", "expense-periods"], []),
     ("/api/ploans/collect/import-ugel", [], []),  # solo lee el archivo
     ("/api/ploans", ["ploans"], []),
     ("/api/admin/deletion-requests", ["admin"] + _SALES + ["buys", "buy"], ["analytics"]),

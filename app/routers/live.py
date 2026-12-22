@@ -82,10 +82,15 @@ async def ws(socket: WebSocket):
     try:
         first = json.loads(await asyncio.wait_for(socket.receive_text(), timeout=10))
         who = await asyncio.to_thread(_auth, str(first.get("token", ""))) if first.get("type") == "auth" else None
-    except (asyncio.TimeoutError, ValueError, WebSocketDisconnect):
+    except WebSocketDisconnect:
+        return  # cerró la pestaña o recargó antes de identificarse: ya no hay a quién responder
+    except (asyncio.TimeoutError, ValueError):
         who = None
     if who is None:
-        await socket.close(code=4401, reason="Sesión no válida")
+        try:
+            await socket.close(code=4401, reason="Sesión no válida")
+        except (WebSocketDisconnect, RuntimeError):
+            pass  # se fue mientras se revisaba el token
         return
     realtime.sockets[socket] = Client(*who)
     try:

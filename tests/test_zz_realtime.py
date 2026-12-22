@@ -1,10 +1,12 @@
 """Tiempo real (sin Redis en las pruebas: modo memoria): WebSocket, avisos, bloqueos y caché."""
 
+import asyncio
+
 import pytest
-from starlette.websockets import WebSocketDisconnect
+from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from app.realtime import realtime
-from app.routers import analytics
+from app.routers import analytics, live
 from tests.test_zz_collections import DATES, _inst, _new_credit
 
 
@@ -26,6 +28,24 @@ def test_ws_rejects_invalid_token(client):
         with pytest.raises(WebSocketDisconnect) as e:
             ws.receive_json()
     assert e.value.code == 4401
+
+
+@pytest.mark.parametrize("first", [None, '{"type": "auth", "token": "no-es-un-token"}'])
+def test_ws_client_gone_before_auth_is_not_an_error(first):
+    """Recargar o cerrar la pestaña antes de terminar de identificarse no debe dejar un error en el servidor."""
+    inbox = [{"type": "websocket.connect"}]
+    if first:
+        inbox.append({"type": "websocket.receive", "text": first})
+    inbox.append({"type": "websocket.disconnect", "code": 1001})
+
+    async def receive():
+        return inbox.pop(0)
+
+    async def send(msg):
+        if msg["type"] != "websocket.accept":
+            raise OSError("cliente desconectado")  # lo que hace uvicorn; Starlette lo vuelve WebSocketDisconnect
+
+    asyncio.run(live.ws(WebSocket({"type": "websocket"}, receive, send)))
 
 
 def test_ws_pushes_invalidations_and_notifications(client, auth):
