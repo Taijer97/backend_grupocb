@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.database import get_db
+from app.database import get_db, parallel
 from app.models import OrgLocation, Stock, Store, StoreEstablishmentLink, Ubigeo, Warehouse
 from app.schemas import ApiList, UbigeoOut
 from app.security import get_current_user
@@ -90,6 +90,14 @@ def _location(db: Session, *, warehouse_id: int | None = None, store_id: int | N
     return db.scalars(stmt.order_by(OrgLocation.id)).first()
 
 
+def _locations_of(db: Session, field) -> dict[int, OrgLocation]:
+    """Ubicación (la primera vigente) de cada almacén o tienda, en UNA consulta (antes era una por cada uno)."""
+    out: dict[int, OrgLocation] = {}
+    for loc in db.scalars(select(OrgLocation).where(OrgLocation.deleted_at.is_(None), field.is_not(None)).order_by(OrgLocation.id)):
+        out.setdefault(getattr(loc, field.key), loc)
+    return out
+
+
 def _sync_location(db: Session, user_id: int, type_id: int, name: str, active: bool, *, warehouse_id=None, store_id=None) -> None:
     loc = _location(db, warehouse_id=warehouse_id, store_id=store_id)
     clash = db.scalar(select(OrgLocation.id).where(
@@ -114,8 +122,8 @@ def _check_can_deactivate(db: Session, active: bool, was_active: bool, loc: OrgL
 
 
 # ---------------- Almacenes ----------------
-def _warehouse_out(db: Session, w: Warehouse, stats: dict) -> WarehouseOut:
-    loc = _location(db, warehouse_id=w.id)
+def _warehouse_out(db: Session, w: Warehouse, stats: dict, locs: dict[int, OrgLocation] | None = None) -> WarehouseOut:
+    loc = locs.get(w.id) if locs is not None else _location(db, warehouse_id=w.id)
     p, u = stats.get(loc.id, (0, 0)) if loc else (0, 0)
     return WarehouseOut(id=w.id, name=w.name, active=bool(w.active), location_id=loc.id if loc else None, products=p, units=u)
 
@@ -126,7 +134,8 @@ def list_warehouses(q: str | None = None, db: Session = Depends(get_db)):
     if q:
         stmt = stmt.where(Warehouse.name.ilike(f"%{q}%"))
     stats = _stats(db)
-    data = [_warehouse_out(db, w, stats) for w in db.scalars(stmt)]
+    locs = _locations_of(db, OrgLocation.warehouse_id)
+    data = [_warehouse_out(db, w, stats, locs) for w in db.scalars(stmt)]
     return ApiList(data=data, total=len(data))
 
 
@@ -157,25 +166,34 @@ def update_warehouse(warehouse_id: int, body: WarehouseIn, db: Session = Depends
 
 
 # ---------------- Tiendas ----------------
-def _store_out(db: Session, s: Store, stats: dict, ubigeos: dict[int, Ubigeo], links: dict[int, list]) -> StoreOut:
-    loc = _location(db, store_id=s.id)
-    p, u = stats.get(loc.id, (0, 0)) if loc else (0, 0)
-    ub = ubigeos.get(s.id_ubigeo)
+def _store_out(s: Store, stats: dict, ubigeos: dict[int, UbigeoOut], links: dict[int, list],
+               locs: dict[int, tuple[int]]) -> StoreOut:
+    loc_id = locs[s.id][0] if s.id in locs else None
+    p, u = stats.get(loc_id, (0, 0)) if loc_id else (0, 0)
     return StoreOut(id=s.id, name=s.name, city=s.city or "", address=s.address or "", phone=s.phone, active=bool(s.active),
-                    ubigeo=UbigeoOut.model_validate(ub) if ub else None,
-                    establishments=[EstablishmentOut.model_validate(x, from_attributes=True) for x in links.get(s.id, [])],
-                    location_id=loc.id if loc else None, products=p, units=u)
+                    ubigeo=ubigeos.get(s.id_ubigeo), establishments=links.get(s.id, []),
+                    location_id=loc_id, products=p, units=u)
 
 
 def _stores_out(db: Session, stores: list[Store]) -> list[StoreOut]:
     ids = {s.id_ubigeo for s in stores}
-    ubigeos = {u.id: u for u in db.scalars(select(Ubigeo).where(Ubigeo.id.in_(ids)))} if ids else {}
-    links: dict[int, list] = {}
-    for link in db.scalars(select(StoreEstablishmentLink).where(StoreEstablishmentLink.terminated_at.is_(None))
-                           .order_by(StoreEstablishmentLink.establishment_number)):
-        links.setdefault(link.store_id, []).append(link)
-    stats = _stats(db)
-    return [_store_out(db, s, stats, ubigeos, links) for s in stores]
+
+    def links_of(s: Session) -> dict[int, list]:
+        out: dict[int, list] = {}
+        for link in s.scalars(select(StoreEstablishmentLink).where(StoreEstablishmentLink.terminated_at.is_(None))
+                              .order_by(StoreEstablishmentLink.establishment_number)):
+            out.setdefault(link.store_id, []).append(EstablishmentOut.model_validate(link, from_attributes=True))
+        return out
+
+    # Ubigeos, establecimientos, existencias y ubicaciones: independientes, van a la vez (ver database.parallel)
+    ubigeos, links, stats, locs = parallel(
+        db,
+        lambda s: {u.id: UbigeoOut.model_validate(u) for u in s.scalars(select(Ubigeo).where(Ubigeo.id.in_(ids)))} if ids else {},
+        links_of,
+        _stats,
+        lambda s: {k: (loc.id,) for k, loc in _locations_of(s, OrgLocation.store_id).items()},
+    )
+    return [_store_out(s, stats, ubigeos, links, locs) for s in stores]
 
 
 @router.get("/stores", response_model=ApiList[StoreOut])

@@ -124,10 +124,12 @@ def refinanceable(customer_id: int, db: Session = Depends(get_db), _: Employee =
     for c in rows:
         debt = debts.get(c.id, Decimal("0.00"))
         if debt > 0:
-            nxt = next((i for i in installment_rows(db, c.id, date.today()) if i["debt"] > 0), None)
+            insts = installment_rows(db, c.id, date.today())
+            nxt = next((i for i in insts if i["debt"] > 0), None)
+            each = c.installment_amount or (insts[0]["amount"] if insts else None)  # cuota pactada; si falta, la 1.ª
             data.append(RefinanceableOut(id=c.id, contract=voucher(c.voucher_series, c.voucher_num),
                                          agreement=c.agreement.shortname if c.agreement else None, date=c.date,
-                                         amount=c.amount, debt=debt, description=_refinance_label(c),
+                                         amount=c.amount, debt=debt, description=_refinance_label(c), installment_amount=each,
                                          next_installment_date=nxt["date"] if nxt else None,
                                          next_installment_debt=nxt["debt"] if nxt else None))
     return ApiList(data=data, total=len(data))
@@ -302,7 +304,7 @@ def _create_contract(body: ContractIn, db: Session = Depends(get_db), user: Empl
                     f"{user.fullname} registró el contrato {voucher(body.voucher_series, body.voucher_num)} de {credit.cus_name} "
                     f"por S/ {amount:,.2f} en {n} cuota{'' if n == 1 else 's'} · {store.name}",
                     screens=[UI["creditos"]], exclude=[user.id], link=f"/creditos?ver={credit.id}", tone="ok")
-    return get_credit(credit.id, None, db, user)
+    return get_credit(credit.id, db, user)
 
 
 # ---------- eliminar contrato (con aprobación) ----------
@@ -509,13 +511,28 @@ def _current_pack(db: Session, config_name: str, shortname: str) -> int | None:
     return db.scalar(select(VoucherPack.id).where(VoucherPack.shortname == shortname).limit(1))
 
 
+_PACK_KINDS = {"contract": ("CURRENT_CONTRACT_VOUCHERPACK_ID", "UGELPANO"),
+               "ticket": ("CURRENT_TICKET_VOUCHERPACK_ID", "BOLETA"),
+               "invoice": ("CURRENT_INVOICE_VOUCHERPACK_ID", "FACTURA")}
+
+
 @router.get("/voucherpacks/current", response_model=ApiResponse[CurrentPacksOut])
 def current_packs(db: Session = Depends(get_db), _: Employee = Depends(get_current_user)):
-    return ApiResponse(data=CurrentPacksOut(
-        contract=_current_pack(db, "CURRENT_CONTRACT_VOUCHERPACK_ID", "UGELPANO"),
-        ticket=_current_pack(db, "CURRENT_TICKET_VOUCHERPACK_ID", "BOLETA"),
-        invoice=_current_pack(db, "CURRENT_INVOICE_VOUCHERPACK_ID", "FACTURA"),
-    ))
+    """Los tres talonarios vigentes con 2 consultas (antes 6): la configuración y los talonarios, de una vez.
+    Misma regla que _current_pack: el configurado si existe; si no, el primero con ese nombre corto."""
+    config = dict(db.execute(select(Configuration.name, Configuration.value)
+                             .where(Configuration.name.in_([c for c, _ in _PACK_KINDS.values()]))).all())
+    packs = db.execute(select(VoucherPack.id, VoucherPack.shortname).order_by(VoucherPack.id)).all()
+    ids = {i for i, _ in packs}
+    first_by_name: dict[str, int] = {}
+    for i, short in packs:
+        first_by_name.setdefault(short, i)
+
+    def pick(conf: str, short: str) -> int | None:
+        v = config.get(conf)
+        return int(v) if v and v.isdigit() and int(v) in ids else first_by_name.get(short)
+
+    return ApiResponse(data=CurrentPacksOut(**{k: pick(c, s) for k, (c, s) in _PACK_KINDS.items()}))
 
 
 # ---------- registro de venta con boleta / factura ----------

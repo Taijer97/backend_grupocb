@@ -9,8 +9,8 @@ from sqlalchemy.orm import Session, aliased, joinedload, selectinload
 from app.store_scope import check_store, scoped, store_scope
 from app.database import get_db
 from app.models import (
-    Agreement, Credit, CreditUnion, Customer, Employee, InvUnit, Installment, Payment, PaymentMethod, Sale, SaleDetail,
-    Store, UnitTrackingTemplateLine, Workcenter,
+    Agreement, Credit, CreditUnion, Customer, Employee, InvUnit, InvUnitIdentifier, Installment, Payment, PaymentMethod, Sale, SaleDetail,
+    Store, UnitTrackingTemplateLine,
 )
 from app.schemas import (
     ApiList, ApiResponse, CreditLineOut, CustomerLoanBrief, CreditOut, CreditSummaryOut, InstallmentOut, NamedOut, PaymentOut, SaleOut,
@@ -18,7 +18,9 @@ from app.schemas import (
 )
 from app.security import get_current_user
 from app.services.deletions import pending_out
-from app.services.credits import credit_aggregates, debt_expr, installment_rows, overdue_exists, status_of, with_aggregates
+from app.services.credits import (
+    credit_aggregates, debt_expr, installment_rows, overdue_exists, sort_aggregates, status_of, with_aggregates,
+)
 
 router = APIRouter(tags=["créditos y ventas"])
 
@@ -43,10 +45,11 @@ def payment_methods(db: Session = Depends(get_db), _: Employee = Depends(get_cur
 
 
 @router.get("/stores", response_model=ApiList[NamedOut])
-def stores(db: Session = Depends(get_db), _: Employee = Depends(get_current_user), scope: int | None = Depends(store_scope)):
+def stores(all: bool = Query(False, description="Todas las sedes (filtro de Créditos), sin la tienda designada"),
+           db: Session = Depends(get_db), _: Employee = Depends(get_current_user), scope: int | None = Depends(store_scope)):
     """Tiendas que puede elegir el usuario: todas, o solo su tienda designada."""
     stmt = select(Store).where(Store.active.is_(True)).order_by(Store.name)
-    if scope is not None:
+    if scope is not None and not all:
         stmt = stmt.where(Store.id == scope)
     rows = db.scalars(stmt).all()
     return ApiList(data=[NamedOut(id=s.id, name=s.name) for s in rows], total=len(rows))
@@ -73,9 +76,16 @@ def _summary(c: Credit, paid, debt, overdue, refinanced_into, discounted=0) -> d
     }
 
 
+# Listado: tienda, modalidad, convenio, talonario y socio vienen en la MISMA consulta (JOIN). Con selectinload eran
+# 5 consultas más por página, y con la BD remota cada una cuesta ~200 ms.
 _credit_opts = (
-    selectinload(Credit.store), selectinload(Credit.paymentmethod), selectinload(Credit.agreement),
-    selectinload(Credit.voucherpack), selectinload(Credit.customer),
+    joinedload(Credit.store), joinedload(Credit.paymentmethod), joinedload(Credit.agreement),
+    joinedload(Credit.voucherpack), joinedload(Credit.customer),
+)
+# Detalle de un solo crédito: todo lo «de uno» viene en la misma consulta (JOIN), no en una consulta aparte cada cosa.
+_credit_detail_opts = (
+    joinedload(Credit.store), joinedload(Credit.paymentmethod), joinedload(Credit.agreement),
+    joinedload(Credit.voucherpack), joinedload(Credit.customer).joinedload(Customer.workcenter),
 )
 
 # Columnas por las que se puede ordenar el listado (como las columnas del sistema anterior).
@@ -208,8 +218,11 @@ def _credit_filters(db: Session, today: date, q, store_id, agreement_id, payment
     return base
 
 
-def _ordered_ids(db: Session, base, sort: str | None, today: date, offset: int | None = None, limit: int | None = None):
-    """Ids del listado en el orden pedido. Sin ``sort``: los más recientes primero."""
+def _ordered_ids(db: Session, base, sort: str | None, today: date, offset: int | None = None, limit: int | None = None,
+                 with_total: bool = False):
+    """Ids del listado en el orden pedido. Sin ``sort``: los más recientes primero.
+    with_total: devuelve (ids, total, socios) contando en la misma consulta (COUNT(*) OVER ()), sin otra ida a la BD;
+    los socios de la página sirven para pedir sus préstamos en paralelo."""
     desc = bool(sort and sort.startswith("-"))
     key = (sort or "").lstrip("-")
     stmt = base.with_only_columns(Credit.id)
@@ -224,10 +237,16 @@ def _ordered_ids(db: Session, base, sort: str | None, today: date, offset: int |
     elif key == "cus_codmod":
         stmt = stmt.join(Customer, Customer.id == Credit.customer_id); col = Customer.ca_modularcode
     elif key in _SORT_AGG:
-        stmt, (inst, paid_q, _refin) = with_aggregates(stmt, Credit.id, today)
-        col = {"paid_amount": func.coalesce(paid_q.c.paid, 0), "discounted_amount": func.coalesce(inst.c.disc, 0),
-               "debt": debt_expr(inst, paid_q)}[key]
-        stmt = stmt.with_only_columns(Credit.id)
+        # solo las sumas que hacen falta para este orden (ver sort_aggregates)
+        paid_q, disc_q = sort_aggregates()
+        paid = func.coalesce(paid_q.c.paid, 0)
+        disc = func.coalesce(disc_q.c.disc, 0)
+        if key in ("paid_amount", "debt"):
+            stmt = stmt.outerjoin(paid_q, paid_q.c.cid == Credit.id)
+        if key in ("discounted_amount", "debt"):
+            stmt = stmt.outerjoin(disc_q, disc_q.c.cid == Credit.id)
+        col = {"paid_amount": paid, "discounted_amount": disc,
+               "debt": Credit.amount - func.coalesce(Credit.downpayment, 0) - paid - disc}[key]
     else:
         stmt = stmt.order_by(Credit.date.desc(), Credit.id.desc())
         col = None
@@ -235,23 +254,46 @@ def _ordered_ids(db: Session, base, sort: str | None, today: date, offset: int |
         stmt = stmt.order_by(col.desc() if desc else col.asc(), Credit.id.desc() if desc else Credit.id.asc())
     if offset is not None:
         stmt = stmt.offset(offset).limit(limit)
-    return list(db.scalars(stmt))
+    if not with_total:
+        return list(db.scalars(stmt))
+    rows = db.execute(stmt.add_columns(func.count().over().label("total"), Credit.customer_id)).all()
+    if rows:
+        return [r[0] for r in rows], rows[0][1], [r[2] for r in rows]
+    # página vacía (p. ej. más allá del final): hace falta contar aparte
+    total = db.scalar(select(func.count()).select_from(base.with_only_columns(Credit.id).subquery())) or 0
+    return [], total, []
 
 
-def _summaries(db: Session, ids: list[int], today: date) -> list[dict]:
+def _summaries(db: Session, ids: list[int], today: date, loans_for: list[int] | None = None) -> list[dict]:
+    """loans_for: socios de la página, ya conocidos → sus préstamos se piden a la vez (otra conexión) que los créditos."""
     if not ids:
         return []
+    pending = None
+    if loans_for is not None and db.get_bind().dialect.name == "mysql":
+        from concurrent.futures import ThreadPoolExecutor
+
+        from app.database import SessionLocal
+        from app.services.ploan_collect import customer_loans
+
+        def fetch():
+            with SessionLocal() as other:
+                return customer_loans(other, loans_for, today)
+
+        pool = ThreadPoolExecutor(max_workers=1)
+        pending = pool.submit(fetch)
+        pool.shutdown(wait=False)
     stmt, (inst, _p, _r) = with_aggregates(select(Credit).where(Credit.id.in_(ids)), Credit.id, today, ids)
     stmt = stmt.add_columns(func.coalesce(inst.c.disc, 0).label("discounted"))
-    by_id = {r[0].id: _summary(*r) for r in db.execute(stmt.options(*_credit_opts)).all()}
-    _add_loans(db, list(by_id.values()), today)
+    by_id = {r[0].id: _summary(*r) for r in db.execute(stmt.options(*_credit_opts)).unique().all()}
+    _add_loans(db, list(by_id.values()), today, pending.result() if pending else None)
     return [by_id[i] for i in ids if i in by_id]
 
 
-def _add_loans(db: Session, rows: list[dict], today: date) -> dict[int, list[dict]]:
-    """Suma a cada fila los préstamos personales con saldo del mismo socio."""
+def _add_loans(db: Session, rows: list[dict], today: date, loans: dict[int, list[dict]] | None = None) -> dict[int, list[dict]]:
+    """Suma a cada fila los préstamos personales con saldo del mismo socio (loans: ya pedidos aparte)."""
     from app.services.ploan_collect import customer_loans
-    loans = customer_loans(db, [r["customer_id"] for r in rows], today)
+    if loans is None:
+        loans = customer_loans(db, [r["customer_id"] for r in rows], today)
     for r in rows:
         own = loans.get(r["customer_id"], [])
         r["ploan_count"], r["ploan_debt"] = len(own), sum((x["debt"] for x in own), Decimal(0))
@@ -274,17 +316,15 @@ def list_credits(
     page: int = Query(1, ge=1),
     take: int = Query(25, ge=1, le=250),
     cols: ColumnFilters = Depends(),
-    scope: int | None = Depends(store_scope),
     db: Session = Depends(get_db),
     _: Employee = Depends(get_current_user),
 ):
-    store_id = scoped(store_id, scope)  # tienda designada del usuario
+    # Créditos > Créditos muestra todas las sedes, aunque el usuario trabaje en una tienda
     today = date.today()
     base = _credit_filters(db, today, q, store_id, agreement_id, paymentmethod_id, customer_id, state, date_from, date_to, paid)
     base = _apply_column_filters(base, cols, today)
-    total = db.scalar(select(func.count()).select_from(base.with_only_columns(Credit.id).subquery())) or 0
-    ids = _ordered_ids(db, base, sort, today, (page - 1) * take, take)
-    return ApiList(data=[CreditSummaryOut(**r) for r in _summaries(db, ids, today)], total=total)
+    ids, total, customers = _ordered_ids(db, base, sort, today, (page - 1) * take, take, with_total=True)
+    return ApiList(data=[CreditSummaryOut(**r) for r in _summaries(db, ids, today, customers)], total=total)
 
 
 _EXPORT_COLS = [
@@ -309,12 +349,10 @@ def export_credits(
     date_to: date | None = None,
     sort: str | None = Query(None, pattern=SORT_PATTERN),
     cols: ColumnFilters = Depends(),
-    scope: int | None = Depends(store_scope),
     db: Session = Depends(get_db),
     _: Employee = Depends(get_current_user),
 ):
-    """Exportar a Excel: todos los créditos que cumplen los filtros, en el orden de la tabla."""
-    store_id = scoped(store_id, scope)  # tienda designada del usuario
+    """Exportar a Excel: todos los créditos que cumplen los filtros (de todas las sedes), en el orden de la tabla."""
     from io import BytesIO
 
     from fastapi.responses import StreamingResponse
@@ -382,13 +420,23 @@ def export_credits(
 def _unit_labels(db: Session, line_ids: list[int]) -> dict[int, list[dict[str, str]]]:
     if not line_ids:
         return {}
-    labels = dict(db.execute(select(UnitTrackingTemplateLine.id, UnitTrackingTemplateLine.field_label)).all())
-    units = db.scalars(select(InvUnit).where(InvUnit.sales_order_line_id.in_(line_ids))
-                       .options(selectinload(InvUnit.identifiers))).all()
+    # Una sola consulta: unidades vendidas con sus identificadores (IMEI, serie…) y el nombre de cada campo.
+    rows = db.execute(
+        select(InvUnit.id, InvUnit.sales_order_line_id, InvUnitIdentifier.template_line_id,
+               UnitTrackingTemplateLine.field_label, InvUnitIdentifier.value)
+        .join(InvUnitIdentifier, InvUnitIdentifier.unit_id == InvUnit.id, isouter=True)
+        .join(UnitTrackingTemplateLine, UnitTrackingTemplateLine.id == InvUnitIdentifier.template_line_id, isouter=True)
+        .where(InvUnit.sales_order_line_id.in_(line_ids))
+        .order_by(InvUnit.id, InvUnitIdentifier.id)
+    ).all()
+    by_unit: dict[int, tuple[int, dict[str, str]]] = {}
+    for uid, line_id, tl_id, label, value in rows:
+        fields = by_unit.setdefault(uid, (line_id, {}))[1]
+        if tl_id is not None:
+            fields[label or str(tl_id)] = value
     out: dict[int, list[dict[str, str]]] = {}
-    for u in units:
-        out.setdefault(u.sales_order_line_id, []).append(
-            {labels.get(i.template_line_id, str(i.template_line_id)): i.value for i in u.identifiers})
+    for line_id, fields in by_unit.values():
+        out.setdefault(line_id, []).append(fields)
     return out
 
 
@@ -402,24 +450,23 @@ def _lines(db: Session, sale: Sale | None) -> list[CreditLineOut]:
 
 
 @router.get("/credits/{credit_id}", response_model=ApiResponse[CreditOut])
-def get_credit(credit_id: int, scope: int | None = Depends(store_scope),
-    db: Session = Depends(get_db), _: Employee = Depends(get_current_user)):
+def get_credit(credit_id: int, db: Session = Depends(get_db), _: Employee = Depends(get_current_user)):
     today = date.today()
     stmt, (inst_agg, _p, _r) = with_aggregates(select(Credit).where(Credit.id == credit_id, Credit.deleted.is_not(True)), Credit.id, today, [credit_id])
     stmt = stmt.add_columns(func.coalesce(inst_agg.c.disc, 0).label("discounted"))
-    row = db.execute(stmt.options(*_credit_opts)).first()
+    row = db.execute(stmt.options(*_credit_detail_opts)).first()
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Crédito no encontrado")
-    c = row[0]
-    check_store(c.store_id, scope, "crédito")
+    c = row[0]  # de cualquier sede: el listado de créditos las muestra todas
     summary = _summary(*row)
     loans = _add_loans(db, [summary], today).get(c.customer_id, [])
-    sale = db.scalar(select(Sale).where(Sale.credit_id == c.id, Sale.deleted.is_(False))
-                     .options(selectinload(Sale.lines).selectinload(SaleDetail.product)).order_by(Sale.id).limit(1))
-    inst_num = {i.id: i.num for i in db.scalars(select(Installment).where(Installment.credit_id == c.id))}
+    sale = db.scalars(select(Sale).where(Sale.credit_id == c.id, Sale.deleted.is_(False))
+                      .options(joinedload(Sale.lines).joinedload(SaleDetail.product)).order_by(Sale.id).limit(1)).unique().first()
+    insts = installment_rows(db, c.id, today)
+    inst_num = {i["id"]: i["num"] for i in insts}
     pays = db.scalars(select(Payment).where(Payment.credit_id == c.id, Payment.deleted.is_not(True))
-                      .options(selectinload(Payment.paymentmethod)).order_by(Payment.date, Payment.id)).all()
-    wc = db.get(Workcenter, c.customer.workcenter_id) if c.customer and c.customer.workcenter_id else None
+                      .options(joinedload(Payment.paymentmethod)).order_by(Payment.date, Payment.id)).all()
+    wc = c.customer.workcenter if c.customer else None
     return ApiResponse(data=CreditOut(
         **summary,
         payment_frequency=c.payment_frequency, cus_address=c.cus_address,
@@ -433,7 +480,7 @@ def get_credit(credit_id: int, scope: int | None = Depends(store_scope),
         refinances=list(db.scalars(select(CreditUnion.origin_id).where(CreditUnion.target_id == c.id))),
         sale_id=sale.id if sale else None, lines=_lines(db, sale),
         installments=[InstallmentOut(**{**i, "overdue": i["overdue"] and not row.refinanced_into})
-                      for i in installment_rows(db, c.id, today)],
+                      for i in insts],
         payments=[PaymentOut(id=p.id, date=p.date, amount=p.amount, installment_num=inst_num.get(p.installment_id),
                              method=p.paymentmethod.name if p.paymentmethod else None, note=p.note, add_by=p.add_by)
                   for p in pays],
@@ -555,8 +602,10 @@ def _sale_filters(q, store_id, voucher_type, date_from, date_to, f: SaleColumnFi
     return stmt
 
 
-def _sale_ids(db: Session, base, sort: str | None, offset: int | None = None, limit: int | None = None) -> list[int]:
-    """Ids del listado en el orden pedido. Sin ``sort``: las más recientes primero."""
+def _sale_ids(db: Session, base, sort: str | None, offset: int | None = None, limit: int | None = None,
+              with_total: bool = False):
+    """Ids del listado en el orden pedido. Sin ``sort``: las más recientes primero.
+    with_total: devuelve (ids, total) contando en la misma consulta (COUNT(*) OVER ())."""
     desc = bool(sort and sort.startswith("-"))
     key = (sort or "").lstrip("-")
     stmt = base.with_only_columns(Sale.id)
@@ -578,7 +627,12 @@ def _sale_ids(db: Session, base, sort: str | None, offset: int | None = None, li
         stmt = stmt.order_by(col.desc() if desc else col.asc(), Sale.id.desc() if desc else Sale.id.asc())
     if offset is not None:
         stmt = stmt.offset(offset).limit(limit)
-    return list(db.scalars(stmt))
+    if not with_total:
+        return list(db.scalars(stmt))
+    rows = db.execute(stmt.add_columns(func.count().over())).all()
+    if rows:
+        return [r[0] for r in rows], rows[0][1]
+    return [], db.scalar(select(func.count()).select_from(base.with_only_columns(Sale.id).subquery())) or 0
 
 
 def _sale_rows(db: Session, stmt, joined: bool = False) -> dict[int, dict]:
@@ -611,9 +665,8 @@ def list_sales(
 ):
     store_id = scoped(store_id, scope)  # tienda designada del usuario
     base = _sale_filters(q, store_id, voucher_type, date_from, date_to, cols)
-    total = db.scalar(select(func.count()).select_from(base.with_only_columns(Sale.id).subquery())) or 0
-    ids = _sale_ids(db, base, sort, (page - 1) * take, take)
-    by_id = _sale_rows(db, select(Sale).where(Sale.id.in_(ids))) if ids else {}
+    ids, total = _sale_ids(db, base, sort, (page - 1) * take, take, with_total=True)  # 2 consultas en total (eran 5)
+    by_id = _sale_rows(db, select(Sale).where(Sale.id.in_(ids)), joined=True) if ids else {}
     return ApiList(data=[SaleSummaryOut(**by_id[i]) for i in ids if i in by_id], total=total)
 
 

@@ -9,9 +9,9 @@ from decimal import Decimal
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
-from app.database import get_db
+from app.database import get_db, parallel
 from app.models import (
     Access, Agreement, Buy, Credit, CreditAudit, DeletionRequest, Employee, Permission, Profile, Sale, Store, Supplier, UserInterface,
 )
@@ -72,18 +72,21 @@ def summary(db: Session = Depends(get_db)):
         .group_by(Profile.id, Profile.name).order_by(Profile.name)
     ).all()
     incomplete = or_(Agreement.companycode == "", Agreement.discountcode == "", Agreement.companycode.is_(None))
-    return ApiResponse(data=SummaryOut(
-        users_total=db.scalar(select(func.count(Employee.id))) or 0,
-        users_active=db.scalar(select(func.count(Employee.id)).where(Employee.active.is_(True))) or 0,
-        users_without_role=db.scalar(select(func.count(Employee.id)).where(Employee.active.is_(True), ~has_access)) or 0,
-        roles=[CountRow(id=i, name=n, count=c) for i, n, c in roles],
-        agreements_active=db.scalar(select(func.count(Agreement.id)).where(Agreement.active.is_(True))) or 0,
-        agreements_incomplete=db.scalar(select(func.count(Agreement.id)).where(Agreement.active.is_(True), incomplete)) or 0,
-        pending_deletions=db.scalar(select(func.count(DeletionRequest.id)).where(DeletionRequest.status == "PENDING")) or 0,
-        deleted_credits=db.scalar(select(func.count(Credit.id)).where(Credit.deleted.is_(True))) or 0,
-        deleted_sales=db.scalar(select(func.count(Sale.id)).where(Sale.deleted.is_(True))) or 0,
-        reversed_buys=db.scalar(select(func.count(Buy.id)).where(Buy.status == "REVERSED")) or 0,
-    ))
+    count = lambda col, *where: select(func.count(col)).where(*where).scalar_subquery()  # noqa: E731
+    # Todos los conteos en UNA consulta (eran 9 consultas, ~200 ms cada una con la BD remota)
+    c = db.execute(select(
+        count(Employee.id).label("users_total"),
+        count(Employee.id, Employee.active.is_(True)).label("users_active"),
+        count(Employee.id, Employee.active.is_(True), ~has_access).label("users_without_role"),
+        count(Agreement.id, Agreement.active.is_(True)).label("agreements_active"),
+        count(Agreement.id, Agreement.active.is_(True), incomplete).label("agreements_incomplete"),
+        count(DeletionRequest.id, DeletionRequest.status == "PENDING").label("pending_deletions"),
+        count(Credit.id, Credit.deleted.is_(True)).label("deleted_credits"),
+        count(Sale.id, Sale.deleted.is_(True)).label("deleted_sales"),
+        count(Buy.id, Buy.status == "REVERSED").label("reversed_buys"),
+    )).one()._mapping
+    return ApiResponse(data=SummaryOut(roles=[CountRow(id=i, name=n, count=cnt) for i, n, cnt in roles],
+                                       **{k: v or 0 for k, v in c.items()}))
 
 
 # ---------- usuarios ----------
@@ -118,6 +121,7 @@ class UserDetail(UserRow):
     address: str
     ubigeo_id: int
     access: list[AccessRow]
+    temp_password: dict | None = None  # {by, at, expires} si tiene una contraseña provisional sin cambiar
 
 
 class UserIn(BaseModel):
@@ -150,6 +154,12 @@ class UserCreate(UserIn):
 
 class PasswordIn(BaseModel):
     password: str = Field(min_length=6, max_length=64)
+    temporary: bool = False  # provisional: al entrar con ella, el usuario debe cambiarla
+
+
+class PasswordSet(BaseModel):
+    temporary: bool
+    expires: datetime | None = None
 
 
 def _access_rows(db: Session, employee_ids: list[int]) -> dict[int, list[AccessRow]]:
@@ -202,9 +212,11 @@ def list_users(
 
 
 def _detail(db: Session, e: Employee) -> UserDetail:
+    from app.routers.auth import temp_password
+
     acc = _access_rows(db, [e.id]).get(e.id, [])
     return UserDetail(**_row(e, acc), firstname=e.firstname, lastpatname=e.lastpatname, lastmatname=e.lastmatname,
-                      city=e.city, address=e.address, ubigeo_id=e.id_ubigeo, access=acc)
+                      city=e.city, address=e.address, ubigeo_id=e.id_ubigeo, access=acc, temp_password=temp_password(db, e.id))
 
 
 @router.get("/users/{user_id}", response_model=ApiResponse[UserDetail])
@@ -264,15 +276,20 @@ def update_user(user_id: int, body: UserIn, db: Session = Depends(get_db), user:
     return ApiResponse(data=_detail(db, e))
 
 
-@router.put("/users/{user_id}/password", response_model=ApiResponse[None])
+@router.put("/users/{user_id}/password", response_model=ApiResponse[PasswordSet])
 def set_password(user_id: int, body: PasswordIn, db: Session = Depends(get_db), user: Employee = Depends(get_current_user)):
+    from app.routers.auth import set_temp_password
+
     e = db.get(Employee, user_id)
     if e is None:
         raise not_found("Usuario no encontrado")
+    if body.temporary and e.id == user.id:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Tu propia contraseña cámbiala en Mi perfil.")
     e.passwd = hash_password(body.password)
     e.upd_by = user.fullname[:45]
+    expires = set_temp_password(db, e.id, user.fullname[:45] if body.temporary else None)
     db.commit()
-    return ApiResponse(data=None)
+    return ApiResponse(data=PasswordSet(temporary=body.temporary, expires=expires))
 
 
 @router.put("/users/{user_id}/access", response_model=ApiResponse[UserDetail])
@@ -569,26 +586,39 @@ def deleted_records(
     skip: int = Query(0, ge=0),
     db: Session = Depends(get_db),
 ):
-    rows: list[DeletedRow] = []
-    if kind in ("all", "credit"):
-        for c in db.scalars(select(Credit).where(Credit.deleted.is_(True))):
-            rows.append(DeletedRow(kind="credit", id=c.id, document=f"Contrato {_doc(c.voucher_series, c.voucher_num)}",
-                                   date=c.date, party=c.cus_name, amount=c.amount, by=c.upd_by, at=c.upd_time, reason=c.note))
-    if kind in ("all", "sale"):
-        for s in db.scalars(select(Sale).where(Sale.deleted.is_(True))):
-            label = {"T": "Boleta", "I": "Factura", "C": "Contrato"}.get(s.voucher_type, "Venta")
-            rows.append(DeletedRow(kind="sale", id=s.id, document=f"{label} {_doc(s.voucher_series, s.voucher_num)}",
-                                   date=s.date, party=s.cus_name, amount=s.total, by=s.upd_by, at=s.upd_time, reason=s.note))
-    if kind in ("all", "buy"):
-        names = {e.id: e.fullname for e in db.scalars(select(Employee))}
-        buys = db.execute(select(Buy, Supplier.name).join(Supplier, Supplier.id == Buy.supplier_id)
-                          .where(Buy.status == "REVERSED")).all()
-        for b, supplier in buys:
+    # Créditos, ventas y compras se leen A LA VEZ (ver database.parallel), solo con las columnas que se muestran.
+    def credits(s: Session) -> list[DeletedRow]:
+        return [DeletedRow(kind="credit", id=i, document=f"Contrato {_doc(ser, num)}", date=d, party=cus, amount=amt,
+                           by=by, at=at, reason=note)
+                for i, ser, num, d, cus, amt, by, at, note in s.execute(
+                    select(Credit.id, Credit.voucher_series, Credit.voucher_num, Credit.date, Credit.cus_name,
+                           Credit.amount, Credit.upd_by, Credit.upd_time, Credit.note).where(Credit.deleted.is_(True)))]
+
+    def sales(s: Session) -> list[DeletedRow]:
+        out = []
+        for i, vt, ser, num, d, cus, total, by, at, note in s.execute(
+                select(Sale.id, Sale.voucher_type, Sale.voucher_series, Sale.voucher_num, Sale.date, Sale.cus_name,
+                       Sale.total, Sale.upd_by, Sale.upd_time, Sale.note).where(Sale.deleted.is_(True))):
+            label = {"T": "Boleta", "I": "Factura", "C": "Contrato"}.get(vt, "Venta")
+            out.append(DeletedRow(kind="sale", id=i, document=f"{label} {_doc(ser, num)}", date=d, party=cus,
+                                  amount=total, by=by, at=at, reason=note))
+        return out
+
+    def buys(s: Session) -> list[DeletedRow]:
+        reverser = aliased(Employee)
+        out = []
+        for b, supplier, who in s.execute(
+                select(Buy, Supplier.name, reverser).join(Supplier, Supplier.id == Buy.supplier_id)
+                .outerjoin(reverser, reverser.id == Buy.reversed_by).where(Buy.status == "REVERSED")):
             label = {"I": "Factura", "T": "Boleta"}.get(b.voucher_type, "Compra")
-            rows.append(DeletedRow(kind="buy", id=b.id, document=f"{label} {_doc(b.voucher_series, b.voucher_num)}",
-                                   date=b.date, party=supplier, amount=b.total,
-                                   by=names.get(b.reversed_by) if b.reversed_by else b.upd_by,
-                                   at=b.reversed_at or b.upd_time, reason=b.reversal_reason))
+            out.append(DeletedRow(kind="buy", id=b.id, document=f"{label} {_doc(b.voucher_series, b.voucher_num)}",
+                                  date=b.date, party=supplier, amount=b.total,
+                                  by=(who.fullname if who else None) if b.reversed_by else b.upd_by,
+                                  at=b.reversed_at or b.upd_time, reason=b.reversal_reason))
+        return out
+
+    jobs = [j for k, j in (("credit", credits), ("sale", sales), ("buy", buys)) if kind in ("all", k)]
+    rows: list[DeletedRow] = [r for part in parallel(db, *jobs) for r in part]
     rows.sort(key=lambda r: (r.at or datetime.min), reverse=True)
     return ApiList(data=rows[skip:skip + take], total=len(rows))
 

@@ -7,7 +7,7 @@ En Python se exponen con nombres más claros (p. ej. Product.id -> columna id_pr
 from datetime import date as date_, datetime
 from decimal import Decimal
 
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, Numeric, String, Text, func
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -1073,6 +1073,31 @@ class PLoanCustomerInfo(Base):
     updated_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 
+class CreditEvaluation(Base):
+    """Evaluación crediticia de un socio con su boleta MINEDU (sql/2026-12-18_credit_evaluation.sql)."""
+
+    __tablename__ = "credit_evaluation"
+
+    id: Mapped[int] = mapped_column("id_credit_evaluation", Integer, primary_key=True)
+    dni: Mapped[str] = mapped_column(String(8), index=True)
+    customer_id: Mapped[int | None] = mapped_column("id_customer", Integer)
+    customer_name: Mapped[str] = mapped_column(String(128), default="")
+    period: Mapped[str] = mapped_column(String(32), default="")
+    ugel: Mapped[str] = mapped_column(String(128), default="")
+    boleta_json: Mapped[str] = mapped_column(Text)  # datos de la boleta, sin el número de cuenta
+    priority_mode: Mapped[bool] = mapped_column(Boolean, default=True)
+    subtract_ignored: Mapped[bool] = mapped_column(Boolean, default=False)
+    capacity: Mapped[Decimal] = mapped_column(Numeric(10, 2))  # cuota CB máxima que soporta la boleta
+    cb_discount: Mapped[Decimal] = mapped_column(Numeric(10, 2))  # descuento CB que ya figura en la boleta
+    available: Mapped[Decimal] = mapped_column(Numeric(10, 2))  # cuota adicional posible (capacidad − descuento CB)
+    system_quota: Mapped[Decimal] = mapped_column(Numeric(10, 2))  # cuota mensual de sus créditos vigentes aquí
+    status: Mapped[str] = mapped_column(String(16))  # APROBADO, REDUCIR, SIN_LIQUIDEZ
+    note: Mapped[str | None] = mapped_column(String(500))
+    add_by: Mapped[str | None] = mapped_column(String(128))
+    add_by_id: Mapped[int | None] = mapped_column("id_add_by", Integer)
+    add_time: Mapped[datetime] = _add_time()
+
+
 class UserPreference(Base):
     """Preferencias por usuario guardadas en el servidor (sql/2026-12-17_user_preference.sql)."""
 
@@ -1098,3 +1123,74 @@ class CommissionRule(Base):
     note: Mapped[str | None] = mapped_column(String(128))
     upd_by: Mapped[str | None] = mapped_column(String(128))
     upd_time: Mapped[datetime] = mapped_column(DateTime)
+
+
+class ExpenseCategory(Base):
+    """Gastos › categorías de los gastos de oficina (útiles, servicios, limpieza…) (sql/2026-12-17_gastos.sql)."""
+
+    __tablename__ = "expense_category"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(64))
+    position: Mapped[int] = mapped_column(Integer, default=0)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
+class Expense(Base):
+    """Gastos de oficina de cada sede (tienda). Se anulan con motivo, no se borran (sql/2026-12-17_gastos.sql)."""
+
+    __tablename__ = "expense"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    store_id: Mapped[int] = mapped_column("id_store", Integer, index=True)
+    category_id: Mapped[int] = mapped_column("id_expense_category", Integer)
+    date: Mapped[date_] = mapped_column(Date, index=True)
+    description: Mapped[str] = mapped_column(String(255))
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    voucher_type: Mapped[str] = mapped_column(String(16), default="SIN")  # BOLETA, FACTURA, RECIBO, TICKET, SIN
+    voucher_number: Mapped[str | None] = mapped_column(String(32))
+    payee: Mapped[str | None] = mapped_column(String(128))  # a quién se pagó
+    payee_doc: Mapped[str | None] = mapped_column(String(16))  # su RUC o DNI
+    payment_method: Mapped[str] = mapped_column(String(16), default="EFECTIVO")
+    note: Mapped[str | None] = mapped_column(String(255))
+    add_by: Mapped[str | None] = mapped_column(String(128))
+    add_time: Mapped[datetime] = mapped_column(DateTime)
+    upd_by: Mapped[str | None] = mapped_column(String(128))
+    upd_time: Mapped[datetime | None] = mapped_column(DateTime)
+    voided: Mapped[bool] = mapped_column(Boolean, default=False)
+    void_reason: Mapped[str | None] = mapped_column(String(255))
+    void_by: Mapped[str | None] = mapped_column(String(128))
+    void_time: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class ExpensePeriod(Base):
+    """Rendición mensual de gastos de una sede (sql/2026-12-18_rendiciones.sql). Sin fila = mes abierto.
+
+    ENVIADA: el encargado la envió al gerente (los gastos del mes quedan bloqueados).
+    OBSERVADA: el gerente la devolvió con un comentario (se puede corregir y reenviar).
+    CERRADA: el gerente registró el reembolso; el mes queda cerrado.
+    """
+
+    __tablename__ = "expense_period"
+    __table_args__ = (UniqueConstraint("id_store", "year", "month", name="uq_expense_period"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    store_id: Mapped[int] = mapped_column("id_store", Integer)
+    year: Mapped[int] = mapped_column(Integer)
+    month: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(16))
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=0)  # total rendido al enviar
+    count: Mapped[int] = mapped_column(Integer, default=0)
+    sent_by: Mapped[str | None] = mapped_column(String(128))
+    sent_by_id: Mapped[int | None] = mapped_column("id_sent_by", Integer)  # para avisarle la respuesta del gerente
+    sent_time: Mapped[datetime | None] = mapped_column(DateTime)
+    observation: Mapped[str | None] = mapped_column(String(500))
+    observed_by: Mapped[str | None] = mapped_column(String(128))
+    observed_time: Mapped[datetime | None] = mapped_column(DateTime)
+    reimbursed_amount: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
+    reimbursed_date: Mapped[date_ | None] = mapped_column(Date)
+    reimbursed_method: Mapped[str | None] = mapped_column(String(16))
+    reimbursed_ref: Mapped[str | None] = mapped_column(String(64))
+    closed_by: Mapped[str | None] = mapped_column(String(128))
+    closed_time: Mapped[datetime | None] = mapped_column(DateTime)
+    note: Mapped[str | None] = mapped_column(String(500))

@@ -10,7 +10,9 @@ from app.config import get_settings
 from app.database import Base, engine
 from app.permissions import enforce_permissions
 from app.realtime import invalidation_for, realtime
-from app.routers import icm, importing, live, menu_config, occasions, ploans, trace
+from app.store_scope import forget_scopes
+from app.security import forget_auth
+from app.routers import credit_eval, expenses, icm, importing, live, menu_config, occasions, ploans, trace
 from app.routers import admin, analytics, auth, buys, categories, collections, deductions, lookups, locations_admin, monitoring, people, manufacturers, products, stock, suppliers, transfers, credits, contracts
 
 settings = get_settings()
@@ -29,6 +31,7 @@ async def lifespan(_: FastAPI):
     if engine.dialect.name == "sqlite":
         Base.metadata.create_all(engine)
         _add_missing_sqlite_columns()
+        expenses.ensure_default_categories()
     await realtime.start()
     yield
     await realtime.stop()
@@ -73,6 +76,9 @@ async def no_store(request: Request, call_next):
     guardarlas en su caché de disco ni reutilizarlas para otro usuario del mismo equipo.
     La caché rápida la maneja la aplicación en memoria (y solo datos de catálogo, ver frontend/src/lib/cache.ts)."""
     response = await call_next(request)
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        forget_scopes()  # un cambio pudo tocar tiendas, roles o accesos: que se recalcule la tienda de cada usuario
+        forget_auth()  # … y que se vuelva a validar el usuario y sus permisos
     if request.url.path.startswith("/api/"):
         response.headers.setdefault("Cache-Control", "no-store, private")
         response.headers.setdefault("Pragma", "no-cache")
@@ -128,5 +134,7 @@ app.include_router(importing.router, prefix="/api", dependencies=[Depends(enforc
 app.include_router(menu_config.router, prefix="/api", dependencies=[Depends(enforce_permissions)])
 app.include_router(occasions.router, prefix="/api", dependencies=[Depends(enforce_permissions)])
 app.include_router(icm.router, prefix="/api", dependencies=[Depends(enforce_permissions)])
+app.include_router(expenses.router, prefix="/api", dependencies=[Depends(enforce_permissions)])
+app.include_router(credit_eval.router, prefix="/api", dependencies=[Depends(enforce_permissions)])
 app.include_router(collections.loan_router, prefix="/api", dependencies=[Depends(enforce_permissions)])  # antes que /ploans/{id}
 app.include_router(ploans.router, prefix="/api", dependencies=[Depends(enforce_permissions)])

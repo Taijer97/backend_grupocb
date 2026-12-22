@@ -44,6 +44,7 @@ class UserOut(ORM):
     lastname: str
     fullname: str
     permissions: UserPermsOut = UserPermsOut()
+    must_change_password: bool = False  # entró con una contraseña provisional
 
 
 class TokenOut(BaseModel):
@@ -502,6 +503,7 @@ class RefinanceableOut(BaseModel):
     amount: Decimal
     debt: Decimal
     description: str  # texto de la línea: "CONTRATO N°001-016870 - CP"
+    installment_amount: Decimal | None = None  # su cuota mensual pactada (para «usar la cuota vigente»)
     # Próxima cuota pendiente (la más antigua con saldo): la que suele estar en proceso de descuento
     # y se puede restar del monto a refinanciar.
     next_installment_date: date_ | None = None

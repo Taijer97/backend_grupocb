@@ -2,11 +2,14 @@ from datetime import UTC, datetime, timedelta
 
 import hashlib
 import hmac
+import threading
+import time
 
 import jwt
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy.orm import Session
+from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.orm import Session, make_transient_to_detached
 
 from app.config import get_settings
 from app.database import get_db
@@ -38,12 +41,54 @@ def verify_password(password: str, password_hash: str) -> bool:
     return hmac.compare_digest(hash_password(password), (password_hash or "").strip().lower())
 
 
-def create_access_token(user_id: int) -> str:
-    expire = datetime.now(UTC) + timedelta(minutes=settings.jwt_expire_minutes)
-    return jwt.encode({"sub": str(user_id), "exp": expire}, settings.jwt_secret, algorithm=settings.jwt_algorithm)
+# Con una contraseña provisional, la sesión solo sirve para leer el usuario y cambiarla.
+TEMP_PASSWORD_PATHS = ("/api/auth/me", "/api/auth/password", "/api/auth/info")
+
+
+def create_access_token(user_id: int, temporary: bool = False) -> str:
+    """temporary: entró con una contraseña provisional; hasta cambiarla no puede usar el sistema."""
+    minutes = 30 if temporary else settings.jwt_expire_minutes
+    claims = {"sub": str(user_id), "exp": datetime.now(UTC) + timedelta(minutes=minutes)}
+    if temporary:
+        claims["pwd"] = "tmp"
+    return jwt.encode(claims, settings.jwt_secret, algorithm=settings.jwt_algorithm)
+
+
+# Sesiones ya validadas: cada pedido validaba el usuario contra la BD (y con la BD remota eso son ~200 ms
+# por consulta). Se recuerda al usuario activo AUTH_TTL segundos; cualquier escritura en la API lo olvida al
+# instante (ver main.py), así que un cambio de clave, rol o estado se aplica enseguida en este proceso.
+AUTH_TTL = 60
+_users: dict[int, tuple[float, dict]] = {}
+_users_lock = threading.Lock()
+
+
+def forget_auth() -> None:
+    """Olvida las sesiones y permisos recordados (tras cualquier escritura)."""
+    with _users_lock:
+        _users.clear()
+    from app.permissions import forget_perms  # evita import circular
+
+    forget_perms()
+
+
+def _load_user(db: Session, user_id: int) -> Employee | None:
+    now = time.monotonic()
+    hit = _users.get(user_id)
+    if hit and now - hit[0] < AUTH_TTL:
+        user = Employee(**hit[1])
+        make_transient_to_detached(user)
+        return db.merge(user, load=False)  # sin consultar la BD
+    user = db.get(Employee, user_id)
+    if user is None or not user.active:
+        return None
+    values = {a.key: getattr(user, a.key) for a in sa_inspect(Employee).column_attrs}
+    with _users_lock:
+        _users[user_id] = (now, values)
+    return user
 
 
 def get_current_user(
+    request: Request,
     creds: HTTPAuthorizationCredentials | None = Depends(bearer),
     db: Session = Depends(get_db),
 ) -> Employee:
@@ -55,7 +100,11 @@ def get_current_user(
         user_id = int(payload["sub"])
     except (jwt.PyJWTError, KeyError, ValueError):
         raise unauthorized
-    user = db.get(Employee, user_id)
-    if user is None or not user.active:
+    user = _load_user(db, user_id)
+    if user is None:
         raise unauthorized
+    temporary = payload.get("pwd") == "tmp"
+    request.state.temp_password = temporary
+    if temporary and request.url.path not in TEMP_PASSWORD_PATHS:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Primero cambia tu contraseña provisional.")
     return user

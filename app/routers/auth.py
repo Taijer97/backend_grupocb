@@ -4,7 +4,7 @@ import time
 from threading import Lock
 
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
@@ -103,24 +103,63 @@ def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
         # Solo se revela a quien ya dio la contraseña correcta
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Tu usuario está desactivado. Pide a un administrador que lo active.")
 
+    temp = None if dev else temp_password(db, user.id)
+    if temp and temp["expires"] < datetime.now().isoformat(timespec="seconds"):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Tu contraseña provisional venció. Pide otra al administrador.")
     throttle.clear(keys)
     if dev:
         log.warning("ACCESO DE DESARROLLO: %s (id %s) entró con DEV_LOGIN_PASSWORD desde %s", user.fullname, user.id, ip)
-    token = create_access_token(user.id)
-    return ApiResponse(data=TokenOut(access_token=token, user=_user_out(db, user)))
+    token = create_access_token(user.id, temporary=bool(temp))
+    return ApiResponse(data=TokenOut(access_token=token, user=_user_out(db, user, must_change=bool(temp))))
 
 
-def _user_out(db: Session, user: Employee) -> UserOut:
+def _user_out(db: Session, user: Employee, must_change: bool = False) -> UserOut:
     p = user_perms(db, user.id)
     out = UserOut.model_validate(user)
     out.permissions = UserPermsOut(is_admin=p.is_admin, roles=p.roles,
                                    screens={k: sorted(v) for k, v in p.screens.items() if v})
+    out.must_change_password = must_change
     return out
 
 
 @router.get("/me", response_model=ApiResponse[UserOut])
-def me(user: Employee = Depends(get_current_user), db: Session = Depends(get_db)):
-    return ApiResponse(data=_user_out(db, user))
+def me(request: Request, user: Employee = Depends(get_current_user), db: Session = Depends(get_db)):
+    return ApiResponse(data=_user_out(db, user, must_change=getattr(request.state, "temp_password", False)))
+
+
+# ---------------------------------------------------------------- Contraseña provisional
+# La pone un administrador (Usuarios › Contraseña provisional). Se guarda en user_preference
+# (clave "pwd_temp") mientras el usuario no la cambie; al entrar con ella solo puede cambiarla.
+
+TEMP_KEY = "pwd_temp"
+TEMP_HOURS = 48
+
+
+def temp_password(db: Session, employee_id: int) -> dict | None:
+    pref = db.get(UserPreference, (employee_id, TEMP_KEY))
+    if pref is None:
+        return None
+    try:
+        return json.loads(pref.value_json)
+    except ValueError:
+        return {"expires": ""}
+
+
+def set_temp_password(db: Session, employee_id: int, by: str | None) -> datetime | None:
+    """Marca (by != None) o quita (by = None) la contraseña del usuario como provisional. No hace commit."""
+    pref = db.get(UserPreference, (employee_id, TEMP_KEY))
+    if by is None:
+        if pref is not None:
+            db.delete(pref)
+        return None
+    now = datetime.now().replace(microsecond=0)
+    expires = now + timedelta(hours=TEMP_HOURS)
+    if pref is None:
+        pref = UserPreference(employee_id=employee_id, key=TEMP_KEY)
+        db.add(pref)
+    pref.value_json = json.dumps({"by": by, "at": now.isoformat(), "expires": expires.isoformat()})
+    pref.upd_time = now
+    return expires
 
 
 @router.get("/info")
@@ -170,7 +209,7 @@ class ProfileIn(BaseModel):
 
 
 class OwnPasswordIn(BaseModel):
-    current: str = Field(min_length=1, max_length=64)
+    current: str = Field(default="", max_length=64)  # no se pide si entró con contraseña provisional
     new: str = Field(min_length=6, max_length=64)
 
 
@@ -217,24 +256,34 @@ def update_profile(body: ProfileIn, user: Employee = Depends(get_current_user), 
     return ApiResponse(data=_profile(db, user))
 
 
-@router.put("/password", response_model=ApiResponse[None])
-def change_own_password(body: OwnPasswordIn, user: Employee = Depends(get_current_user), db: Session = Depends(get_db)):
-    """Cambiar la contraseña propia: exige la actual (con el mismo bloqueo por intentos que el login)."""
+class PasswordChanged(BaseModel):
+    access_token: str  # sesión normal, que reemplaza a la de contraseña provisional
+
+
+@router.put("/password", response_model=ApiResponse[PasswordChanged])
+def change_own_password(body: OwnPasswordIn, request: Request, user: Employee = Depends(get_current_user),
+                        db: Session = Depends(get_db)):
+    """Cambiar la contraseña propia: exige la actual (con el mismo bloqueo por intentos que el login),
+    salvo si acaba de entrar con una contraseña provisional."""
+    temporary = getattr(request.state, "temp_password", False)
     keys = [f"pwd:{user.id}"]
     wait = throttle.retry_after(keys)
     if wait:
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS,
                             f"Demasiados intentos. Vuelve a intentar en {max(1, round(wait / 60))} min.")
-    if not verify_password(body.current, user.passwd):
+    if not temporary and not verify_password(body.current, user.passwd):
         throttle.fail(keys)
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "La contraseña actual no es correcta.")
-    if body.new == body.current:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "La nueva contraseña debe ser distinta de la actual.")
+    if verify_password(body.new, user.passwd):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            "La nueva contraseña debe ser distinta de la provisional." if temporary
+                            else "La nueva contraseña debe ser distinta de la actual.")
     throttle.clear(keys)
     user.passwd = hash_password(body.new)
     user.upd_by = user.fullname[:45]
+    set_temp_password(db, user.id, None)
     db.commit()
-    return ApiResponse(data=None)
+    return ApiResponse(data=PasswordChanged(access_token=create_access_token(user.id)))
 
 
 # ---------------------------------------------------------------- Apartados anclados en Inicio (por usuario)

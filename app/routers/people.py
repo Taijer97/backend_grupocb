@@ -20,9 +20,9 @@ from decimal import Decimal
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, or_, select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, joinedload, selectinload
 
-from app.database import get_db
+from app.database import get_db, parallel
 from app.models import Agreement, Credit, Customer, Employee, Sale, Ubigeo, Workcenter
 from app.routers.contracts import _debts
 from app.schemas import ApiList, UbigeoOut
@@ -312,19 +312,23 @@ def list_teachers(
         stmt = stmt.where(Customer.ca_conditioncode == condition)
     if is_customer is not None:
         stmt = stmt.where(func.coalesce(Customer.is_customer, False).is_(is_customer))
-    total = db.scalar(stmt.with_only_columns(func.count(Customer.id))) or 0
-    customers = db.scalars(stmt.options(selectinload(Customer.agreement), selectinload(Customer.workcenter))
-                           .order_by(Customer.fullname1, Customer.id).offset((page - 1) * take).limit(take)).all()
-    counts = dict(db.execute(select(Credit.customer_id, func.count()).where(
-        Credit.customer_id.in_([c.id for c in customers]), func.coalesce(Credit.deleted, False).is_(False))
-        .group_by(Credit.customer_id)).all()) if customers else {}
-    rows = [(c, counts.get(c.id, 0)) for c in customers]
-    data = [TeacherRow(
-        id=c.id, fullname=c.fullname1 or _fullname1(c), dni=c.dni, codmod=c.ca_modularcode,
-        agreement=c.agreement.shortname if c.agreement else None, workcenter=c.workcenter.name if c.workcenter else None,
-        condition=c.ca_conditioncode, sex=c.sex or "U", income=c.ca_income, netincome=c.ca_netincome, creditlimit=c.ca_creditlimit,
-        credits=n, is_customer=bool(c.is_customer),
-    ) for c, n in rows]
+
+    def page_rows(sess: Session) -> list[TeacherRow]:
+        customers = sess.scalars(stmt.options(joinedload(Customer.agreement), joinedload(Customer.workcenter))
+                                 .order_by(Customer.fullname1, Customer.id).offset((page - 1) * take).limit(take)).unique().all()
+        counts = dict(sess.execute(select(Credit.customer_id, func.count()).where(
+            Credit.customer_id.in_([c.id for c in customers]), func.coalesce(Credit.deleted, False).is_(False))
+            .group_by(Credit.customer_id)).all()) if customers else {}
+        return [TeacherRow(
+            id=c.id, fullname=c.fullname1 or _fullname1(c), dni=c.dni, codmod=c.ca_modularcode,
+            agreement=c.agreement.shortname if c.agreement else None, workcenter=c.workcenter.name if c.workcenter else None,
+            condition=c.ca_conditioncode, sex=c.sex or "U", income=c.ca_income, netincome=c.ca_netincome,
+            creditlimit=c.ca_creditlimit, credits=counts.get(c.id, 0), is_customer=bool(c.is_customer),
+        ) for c in customers]
+
+    # El total y la página (con convenio e institución en JOIN y luego los créditos) van a la vez (database.parallel).
+    # Contarlo en la misma consulta (COUNT(*) OVER ()) obliga a ordenar a todos los docentes: es más lento.
+    total, data = parallel(db, lambda sess: sess.scalar(stmt.with_only_columns(func.count(Customer.id))) or 0, page_rows)
     return ApiList(data=data, total=total)
 
 

@@ -29,7 +29,7 @@ UI = {
     "compras": 9, "stock_compras": 10, "proveedores": 11, "movimientos": 37,
     "ventas": 13, "creditos": 14, "contrato": 33, "venta_boleta": 31, "venta_factura": 32,
     "docentes": 16, "instituciones": 17,
-    "registros_eliminados": 30, "importar": 40, "menu_inicio": 2, "comisiones": 60, "usuarios": 21, "roles": 27, "permisos": 29, "convenios": 34,
+    "registros_eliminados": 30, "importar": 40, "menu_inicio": 2, "comisiones": 60, "gastos": 61, "usuarios": 21, "roles": 27, "permisos": 29, "convenios": 34,
     "tiendas_admin": 25, "almacenes_admin": 26,
     "procesar_pagos": 24, "rep_por_cobrar": 23, "periodos": 39,
     "stock_almacenes": 35, "stock_tiendas": 36, "monitoreo": 38,
@@ -48,7 +48,27 @@ class UserPerms:
         return self.is_admin or any(action in self.screens.get(s, ()) for s in screens)
 
 
+_perms: dict[int, tuple[float, UserPerms]] = {}
+PERMS_TTL = 60  # se olvidan antes ante cualquier escritura (forget_perms, desde main.py)
+
+
+def forget_perms() -> None:
+    _perms.clear()
+
+
 def user_perms(db: Session, employee_id: int) -> UserPerms:
+    """Roles y permisos del usuario; se recuerdan PERMS_TTL s para no consultar la BD en cada pedido."""
+    import time
+
+    hit = _perms.get(employee_id)
+    if hit and time.monotonic() - hit[0] < PERMS_TTL:
+        return hit[1]
+    perms = _load_perms(db, employee_id)
+    _perms[employee_id] = (time.monotonic(), perms)
+    return perms
+
+
+def _load_perms(db: Session, employee_id: int) -> UserPerms:
     roles = db.execute(
         select(Profile.id, Profile.name).join(Access, Access.profile_id == Profile.id)
         .where(Access.employee_id == employee_id, Access.active.is_(True)).distinct()
@@ -85,6 +105,15 @@ RULES: dict[tuple[str, str], tuple[tuple[int, ...], str]] = {
     ("POST", "/api/transfers"): ((UI["movimientos"],), "add"),
     # Créditos
     ("POST", "/api/contracts"): ((UI["contrato"],), "add"),
+    # Evaluación crediticia (boleta MINEDU por QR): quien ve créditos o registra contratos
+    ("GET", "/api/credit-eval/customer"): ((UI["creditos"], UI["contrato"]), "view"),
+    ("POST", "/api/credit-eval/boleta/start"): ((UI["creditos"], UI["contrato"]), "view"),
+    ("POST", "/api/credit-eval/boleta/captcha"): ((UI["creditos"], UI["contrato"]), "view"),
+    ("POST", "/api/credit-eval/boleta/validate"): ((UI["creditos"], UI["contrato"]), "view"),
+    ("POST", "/api/credit-eval/preview"): ((UI["creditos"], UI["contrato"]), "view"),
+    ("POST", "/api/credit-evaluations"): ((UI["creditos"], UI["contrato"]), "view"),
+    ("GET", "/api/credit-evaluations"): ((UI["creditos"], UI["contrato"]), "view"),
+    ("GET", "/api/credit-evaluations/{evaluation_id}"): ((UI["creditos"], UI["contrato"]), "view"),
     ("POST", "/api/sales"): ((UI["venta_boleta"], UI["venta_factura"]), "add"),
     ("POST", "/api/credits/{credit_id}/delete"): ((UI["creditos"],), "delete"),
     # Stock
@@ -154,6 +183,17 @@ RULES: dict[tuple[str, str], tuple[tuple[int, ...], str]] = {
     ("GET", "/api/icm/workers/{worker_id}/statement.xlsx"): ((UI["comisiones"],), "view"),
     ("GET", "/api/icm/rules"): ((UI["comisiones"],), "view"),
     ("PUT", "/api/icm/rules"): ((UI["comisiones"],), "edit"),
+    # Gastos de oficina
+    ("GET", "/api/expenses"): ((UI["gastos"],), "view"),
+    ("GET", "/api/expenses/report"): ((UI["gastos"],), "view"),
+    ("POST", "/api/expenses"): ((UI["gastos"],), "add"),
+    ("PUT", "/api/expenses/{expense_id}"): ((UI["gastos"],), "edit"),
+    ("POST", "/api/expenses/{expense_id}/void"): ((UI["gastos"],), "delete"),
+    ("PUT", "/api/expense-categories"): ((UI["gastos"],), "edit"),
+    ("GET", "/api/expense-periods"): ((UI["gastos"],) + ADMIN_SCREENS, "view"),
+    ("POST", "/api/expense-periods/send"): ((UI["gastos"],), "add"),
+    ("POST", "/api/expense-periods/{period_id}/observe"): (ADMIN_SCREENS, "view"),
+    ("POST", "/api/expense-periods/{period_id}/reimburse"): (ADMIN_SCREENS, "view"),
     ("GET", f"{_A}/deleted"): ((UI["registros_eliminados"],), "view"),
     ("GET", f"{_A}/deletion-requests"): ((UI["registros_eliminados"],), "view"),
     ("POST", f"{_A}/deletion-requests/{{request_id}}/approve"): ((UI["registros_eliminados"],), "delete"),
@@ -174,7 +214,7 @@ def enforce_permissions(
     if rule is None:
         return
     screens, action = rule
-    user = get_current_user(creds, db)
+    user = get_current_user(request, creds, db)
     if not user_perms(db, user.id).allows(screens, action):
         name = db.scalar(select(UserInterface.name).where(UserInterface.id == screens[0])) or "esta pantalla"
         raise HTTPException(status.HTTP_403_FORBIDDEN,

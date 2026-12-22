@@ -5,11 +5,15 @@
 - La elección se guarda en el servidor (user_preference «store»), así vale en todas sus pestañas y equipos.
 """
 
+import time
+from threading import Lock
+
 from fastapi import Depends, HTTPException, status
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.config import get_settings
 from app.database import get_db
 from app.models import Access, Employee, Store, UserPreference
 from app.permissions import user_perms
@@ -79,9 +83,31 @@ def scope_info(db: Session, user: Employee) -> StoreScopeOut:
     return StoreScopeOut(stores=stores, active=active, can_all=full)
 
 
+# Casi todas las pantallas consultan la tienda del usuario; calcularla son 4 consultas a la base.
+# Se recuerda unos segundos por usuario; cualquier cambio hecho por la API (elegir tienda, editar usuarios,
+# roles o tiendas) la olvida al instante (ver forget_scopes en main.py).
+_url = get_settings().database_url
+SCOPE_TTL = 0.0 if ("memory" in _url) else 30.0  # pruebas: sin memoria, cada prueba cambia datos por su cuenta
+_scopes: dict[int, tuple[float, int | None]] = {}
+_lock = Lock()
+
+
+def forget_scopes() -> None:
+    with _lock:
+        _scopes.clear()
+
+
 def store_scope(db: Session = Depends(get_db), user: Employee = Depends(get_current_user)) -> int | None:
     """Tienda a la que se limita lo que ve el usuario; None = todas."""
-    return scope_info(db, user).active
+    now = time.monotonic()
+    hit = _scopes.get(user.id)
+    if hit and now - hit[0] < SCOPE_TTL:
+        return hit[1]
+    active = scope_info(db, user).active
+    if SCOPE_TTL:
+        with _lock:
+            _scopes[user.id] = (now, active)
+    return active
 
 
 def set_active_store(db: Session, user: Employee, store_id: int | None) -> StoreScopeOut:
@@ -98,6 +124,7 @@ def set_active_store(db: Session, user: Employee, store_id: int | None) -> Store
     pref.value_json = "" if store_id is None else str(store_id)
     pref.upd_time = datetime.now()
     db.commit()
+    forget_scopes()
     return scope_info(db, user)
 
 

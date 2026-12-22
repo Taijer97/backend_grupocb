@@ -61,8 +61,11 @@ def mark_seen(user: Employee = Depends(get_current_user)):
 def _auth(token: str):
     """Usuario y permisos del token (el primer mensaje del socket, para no ponerlo en la URL)."""
     try:
-        user_id = int(jwt.decode(token, settings.jwt_secret, algorithms=[settings.jwt_algorithm])["sub"])
+        payload = jwt.decode(token, settings.jwt_secret, algorithms=[settings.jwt_algorithm])
+        user_id = int(payload["sub"])
     except (jwt.PyJWTError, KeyError, ValueError):
+        return None
+    if payload.get("pwd") == "tmp":  # contraseña provisional: aún no puede usar el sistema
         return None
     with SessionLocal() as db:
         user = db.get(Employee, user_id)

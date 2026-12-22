@@ -29,18 +29,20 @@ def test_designated_store_limits_what_a_seller_sees(client, auth):
     info = client.get("/api/auth/store", headers=me).json()["data"]
     assert info["can_all"] is False and info["active"] == 1 and {s["id"] for s in info["stores"]} == {1, 2}
 
-    admin_store1 = client.get("/api/credits", headers=auth, params={"store_id": 1}).json()["total"]
-    assert admin_store1 > 0
-    # pide otra tienda en el filtro: igual ve solo la suya
-    assert client.get("/api/credits", headers=me, params={"store_id": 2}).json()["total"] == admin_store1
+    # Créditos > Créditos muestra todas las sedes, aunque trabaje en una tienda
+    admin_all = client.get("/api/credits", headers=auth).json()["total"]
+    assert admin_all > 0
+    assert client.get("/api/credits", headers=me).json()["total"] == admin_all
     credit_id = client.get("/api/credits", headers=me).json()["data"][0]["id"]
     assert client.get(f"/api/credits/{credit_id}", headers=me).status_code == 200
+    # el selector de tienda de las ventas sigue limitado; el filtro de créditos ofrece todas
     assert [s["id"] for s in client.get("/api/stores", headers=me).json()["data"]] == [1]
+    assert {s["id"] for s in client.get("/api/stores", headers=me, params={"all": "true"}).json()["data"]} >= {1, 2}
 
-    # cambia a su otra tienda: ya no ve los créditos ni el stock de la tienda 1
+    # cambia a su otra tienda: los créditos se siguen viendo; el stock de la tienda 1 no
     assert client.put("/api/auth/store", headers=me, json={"store_id": 2}).json()["data"]["active"] == 2
-    assert client.get("/api/credits", headers=me).json()["total"] == 0
-    assert client.get(f"/api/credits/{credit_id}", headers=me).status_code == 404
+    assert client.get("/api/credits", headers=me).json()["total"] == admin_all
+    assert client.get(f"/api/credits/{credit_id}", headers=me).status_code == 200
     assert all(r["location_name"] != "TIENDA CB - ATALAYA" for r in client.get("/api/stock", headers=me).json()["data"])
 
     # no puede ver todas ni elegir una tienda que no tiene

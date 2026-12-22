@@ -33,6 +33,10 @@ class Settings(BaseSettings):
     dev_login_user: str = ""
     dev_login_password: str = ""
 
+    # Lectura de boletas MINEDU por su QR (API read-boletas). El token va solo aquí (.env), nunca en el navegador.
+    boleta_api_url: str = "https://read-boletas.jamuywasi.com/api/boleta"
+    boleta_api_token: str = ""
+
     # Protección contra fuerza bruta: intentos fallidos permitidos por usuario antes de bloquear
     login_max_attempts: int = 5
     login_lock_minutes: int = 5

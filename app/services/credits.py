@@ -93,6 +93,27 @@ def overdue_exists(credit_id_col, today: date):
     )
 
 
+def sort_aggregates():
+    """Solo para ORDENAR todo el listado por pagado / descontado / saldo: sumas directas por crédito, sin pasar por
+    las cuotas (credit_aggregates arma subconsultas anidadas sobre todas las cuotas y tarda ~10 s con la BD completa).
+    Dan los mismos montos: «pagado» = pagos de cuotas; «descontado» = descuentos de las cuotas del crédito."""
+    paid = (
+        select(Payment.credit_id.label("cid"), func.sum(Payment.amount).label("paid"))
+        .where(Payment.deleted.is_not(True), Payment.credit_id.is_not(None), Payment.installment_id.is_not(None),
+               Payment.installment_id != 0)
+        .group_by(Payment.credit_id)
+        .subquery()
+    )
+    disc = (
+        select(Installment.credit_id.label("cid"), func.sum(Discount.amount).label("disc"))
+        .join(Installment, Installment.id == Discount.installment_id)
+        .where(Discount.deleted.is_not(True))
+        .group_by(Installment.credit_id)
+        .subquery()
+    )
+    return paid, disc
+
+
 def debt_expr(inst, paid):
     """Saldo como en el sistema anterior: monto − cuota inicial − pagado − descontado (no la suma de las cuotas
     abiertas, que puede diferir unos céntimos por redondeo del cronograma)."""

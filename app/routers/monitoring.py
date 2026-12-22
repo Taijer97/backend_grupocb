@@ -19,7 +19,7 @@ from pydantic import BaseModel
 from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session, selectinload
 
-from app.database import get_db
+from app.database import get_db, parallel
 from app.models import (
     Buy, BuyDetail, InvUnit, OrgLocation, Product, Sale, SaleDetail, Stock, StockMvt, StockTransference,
     StockTransferenceDetail, Store, Supplier, UnitTrackingTemplateLine, Warehouse,
@@ -96,36 +96,47 @@ def _locations(db: Session, used: set[str]) -> list[LocationCol]:
 
 @router.get("/overview", response_model=EagleOut)
 def overview(db: Session = Depends(get_db), scope: int | None = Depends(store_scope)):
-    quantities: dict[int, dict[str, int]] = {}
     q_stmt = (select(Stock.product_id, Stock.type, Stock.warehouse_id, Stock.store_id, func.sum(Stock.quantity))
               .group_by(Stock.product_id, Stock.type, Stock.warehouse_id, Stock.store_id))
     if scope is not None:  # tienda designada: solo su columna
         q_stmt = q_stmt.where(Stock.store_id == scope)
-    for pid, type_, wid, sid, qty in db.execute(q_stmt):
+    moves_stmt = (select(Stock.product_id,
+                         func.sum(case((func.coalesce(StockMvt.buydetail_id, 0) != 0, StockMvt.quantity), else_=0)),
+                         func.sum(case((func.coalesce(StockMvt.saledetail_id, 0) != 0, StockMvt.quantity), else_=0)))
+                  .join(Stock, Stock.id == StockMvt.stock_id).group_by(Stock.product_id))
+    # Las 5 consultas son independientes: van a la vez (ver database.parallel)
+    stock_rows, move_rows, products, warehouses, stores = parallel(
+        db,
+        lambda s: s.execute(q_stmt).all(),
+        lambda s: s.execute(moves_stmt).all(),
+        lambda s: s.execute(select(Product.id, Product.name, Product.code, Product.tracking_type)
+                            .where(Product.deleted.is_(False)).order_by(Product.name, Product.id)).all(),
+        lambda s: s.execute(select(Warehouse.id, Warehouse.name, Warehouse.active).order_by(Warehouse.id)).all(),
+        lambda s: s.execute(select(Store.id, Store.name, Store.active).order_by(Store.id)).all(),
+    )
+    quantities: dict[int, dict[str, int]] = {}
+    for pid, type_, wid, sid, qty in stock_rows:
         if qty:
             quantities.setdefault(pid, {})[_key(type_, wid, sid)] = int(qty)
-    moves = {pid: (int(b or 0), -int(s or 0)) for pid, b, s in db.execute(
-        select(Stock.product_id,
-               func.sum(case((func.coalesce(StockMvt.buydetail_id, 0) != 0, StockMvt.quantity), else_=0)),
-               func.sum(case((func.coalesce(StockMvt.saledetail_id, 0) != 0, StockMvt.quantity), else_=0)))
-        .join(Stock, Stock.id == StockMvt.stock_id).group_by(Stock.product_id)
-    )}
+    moves = {pid: (int(b or 0), -int(s or 0)) for pid, b, s in move_rows}
     rows = []
-    for p in db.scalars(select(Product).where(Product.deleted.is_(False)).order_by(Product.name, Product.id)):
-        q = quantities.get(p.id, {})
-        inp, out = moves.get(p.id, (0, 0))
+    for pid, name, code, tracking in products:
+        q = quantities.get(pid, {})
+        inp, out = moves.get(pid, (0, 0))
         stock = sum(q.values())
         ok = stock == inp - out
         if scope is not None:  # el cuadre total (compras − ventas) es de todas las ubicaciones
             if q:
-                rows.append(EagleRow(product_id=p.id, name=p.name, code=p.code, tracking_type=p.tracking_type or "NONE",
+                rows.append(EagleRow(product_id=pid, name=name, code=code, tracking_type=tracking or "NONE",
                                      input=inp, output=out, stock=stock, ok=True, quantities=q))
             continue
         if q or not ok:
-            rows.append(EagleRow(product_id=p.id, name=p.name, code=p.code, tracking_type=p.tracking_type or "NONE",
+            rows.append(EagleRow(product_id=pid, name=name, code=code, tracking_type=tracking or "NONE",
                                  input=inp, output=out, stock=stock, ok=ok, quantities=q))
     used = {k for r in rows for k in r.quantities}
-    return EagleOut(locations=_locations(db, used), rows=rows)
+    cols = [LocationCol(key=f"W{i}", type="W", id=i, name=n) for i, n, a in warehouses if a or f"W{i}" in used]
+    cols += [LocationCol(key=f"S{i}", type="S", id=i, name=n) for i, n, a in stores if a or f"S{i}" in used]
+    return EagleOut(locations=cols, rows=rows)
 
 
 def _product(db: Session, product_id: int) -> Product:
