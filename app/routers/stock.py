@@ -5,10 +5,10 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import InvUnit, InvUnitIdentifier, OrgLocation, Product, Stock
+from app.models import Employee, InvUnit, InvUnitIdentifier, OrgLocation, Product, Stock
 from app.schemas import ApiList
 from app.security import get_current_user
-from app.store_scope import store_scope
+from app.store_scope import can_take_from, store_scope
 
 router = APIRouter(prefix="/stock", tags=["stock"], dependencies=[Depends(get_current_user)])
 
@@ -38,6 +38,7 @@ def list_stock(
     take: int = Query(50, ge=1, le=500),
     db: Session = Depends(get_db),
     scope: int | None = Depends(store_scope),
+    user: Employee = Depends(get_current_user),
 ):
     stmt = (
         select(Stock, Product, OrgLocation)
@@ -63,7 +64,9 @@ def list_stock(
         if not found:
             return ApiList(data=[], total=0)
         stmt = stmt.where(or_(*[(Stock.product_id == pid) & (Stock.location_id == lid) for pid, lid in found]))
-    if scope is not None:  # tienda designada: solo sus artículos
+    # Al armar un traslado se consulta un producto en el origen, que puede ser un almacén u otra de sus tiendas
+    origin = bool(location_id and product_id) and can_take_from(db, user, db.get(OrgLocation, location_id))
+    if scope is not None and not origin:  # tienda designada: solo sus artículos
         stmt = stmt.where(OrgLocation.store_id == scope)
     if location_id:
         stmt = stmt.where(Stock.location_id == location_id)

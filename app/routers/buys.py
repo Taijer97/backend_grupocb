@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.config import get_settings
 from app.database import get_db
+from app.excel import plain
 from app.models import (
     Buy, BuyDetail, Currency, Employee, InvUnit, InvUnitHistory, InvUnitIdentifier, OrgLocation, Product, Stock, Supplier,
     UnitTrackingTemplateLine,
@@ -270,7 +271,7 @@ def export_buys(
                 cell.number_format = fmt
                 v = cell
             out.append(v)
-        ws.append(out)
+        ws.append(plain(ws, out))
     buf = BytesIO()
     wb.save(buf)
     buf.seek(0)

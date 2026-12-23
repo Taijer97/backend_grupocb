@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.database import get_db
-from app.models import Access, Employee, Store, UserPreference
+from app.models import Access, Employee, OrgLocation, Store, UserPreference
 from app.permissions import user_perms
 from app.security import get_current_user
 
@@ -131,6 +131,13 @@ def set_active_store(db: Session, user: Employee, store_id: int | None) -> Store
 def scoped(requested: int | None, scope: int | None) -> int | None:
     """Filtro de tienda que se aplica: el pedido si ve todas, si no, siempre su tienda."""
     return requested if scope is None else scope
+
+
+def can_take_from(db: Session, user: Employee, location: OrgLocation | None) -> bool:
+    """Si el usuario puede sacar stock de esa ubicación: los almacenes y sus tiendas asignadas, no las de otros."""
+    if location is None:
+        return False
+    return location.store_id is None or can_see_all(db, user) or location.store_id in {s.id for s in assigned_stores(db, user)}
 
 
 def check_store(store_id: int | None, scope: int | None, what: str = "registro") -> None:

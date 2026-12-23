@@ -14,7 +14,7 @@ from app.models import UserPreference
 from app.security import get_current_user
 
 router = APIRouter(tags=["administración"], dependencies=[Depends(get_current_user)])
-GLOBAL, KEY = 0, "menu"
+GLOBAL, KEY, DEV_KEY = 0, "menu", "modules"
 
 
 class MenuConfig(BaseModel):
@@ -38,6 +38,33 @@ class MenuConfig(BaseModel):
         return out
 
 
+class MenuConfigOut(MenuConfig):
+    dev: dict[str, str] = {}  # apartados en desarrollo → aviso (Desarrollador › Estado de apartados)
+
+
+def _save(db: Session, key: str, value: str) -> None:
+    p = db.get(UserPreference, (GLOBAL, key)) or UserPreference(employee_id=GLOBAL, key=key)
+    p.value_json = value
+    p.upd_time = datetime.now()
+    db.add(p)
+
+
+def save_menu(db: Session, cfg: MenuConfig) -> None:
+    _save(db, KEY, cfg.model_dump_json())
+
+
+def load_dev(db: Session) -> dict[str, str]:
+    p = db.get(UserPreference, (GLOBAL, DEV_KEY))
+    try:
+        return {str(k): str(v) for k, v in json.loads(p.value_json).items()} if p else {}
+    except (ValueError, TypeError, AttributeError):
+        return {}
+
+
+def save_dev(db: Session, dev: dict[str, str]) -> None:
+    _save(db, DEV_KEY, json.dumps(dev, ensure_ascii=False))
+
+
 def _load(db: Session) -> MenuConfig:
     p = db.get(UserPreference, (GLOBAL, KEY))
     if not p:
@@ -48,10 +75,10 @@ def _load(db: Session) -> MenuConfig:
         return MenuConfig()
 
 
-@router.get("/menu-config", response_model=MenuConfig)
+@router.get("/menu-config", response_model=MenuConfigOut)
 def get_menu(db: Session = Depends(get_db)):
     """Lo leen todos: el menú lateral aplica estos cambios."""
-    return _load(db)
+    return MenuConfigOut(**_load(db).model_dump(), dev=load_dev(db))
 
 
 @router.get("/admin/menu", response_model=MenuConfig)
@@ -61,9 +88,6 @@ def admin_get_menu(db: Session = Depends(get_db)):
 
 @router.put("/admin/menu", response_model=MenuConfig)
 def put_menu(body: MenuConfig, db: Session = Depends(get_db)):
-    p = db.get(UserPreference, (GLOBAL, KEY)) or UserPreference(employee_id=GLOBAL, key=KEY)
-    p.value_json = body.model_dump_json()
-    p.upd_time = datetime.now()
-    db.add(p)
+    save_menu(db, body)
     db.commit()
     return body

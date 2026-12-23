@@ -15,8 +15,10 @@ from app.schemas import (
 )
 from app.security import get_current_user
 from app.services.inventory import transfer_line
+from app.store_scope import can_take_from
 
 router = APIRouter(tags=["movimientos de stock"])
+OTHER_STORE = "Esa tienda no es tuya: pide el traslado a su encargado o a un administrador."
 
 
 def _labels(db: Session) -> dict[int, str]:
@@ -29,9 +31,11 @@ def _idents(u: InvUnit, labels: dict[int, str]) -> dict[str, str]:
 
 @router.get("/inv/units/available", response_model=ApiList[AvailableUnitOut])
 def available_units(
-    product_id: int, location_id: int, db: Session = Depends(get_db), _: Employee = Depends(get_current_user)
+    product_id: int, location_id: int, db: Session = Depends(get_db), user: Employee = Depends(get_current_user)
 ):
     """Equipos con serie que están físicamente en la ubicación y no se han vendido."""
+    if not can_take_from(db, user, db.get(OrgLocation, location_id)):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, OTHER_STORE)
     rows = db.scalars(
         select(InvUnit)
         .where(InvUnit.product_id == product_id, InvUnit.location_id == location_id,
@@ -143,6 +147,8 @@ def create_transfer(body: TransferIn, db: Session = Depends(get_db), user: Emplo
     dest = db.get(OrgLocation, body.to_location_id)
     if origin is None or not origin.is_active or dest is None or not dest.is_active:
         raise bad("Ubicación de origen o destino no válida")
+    if not can_take_from(db, user, origin):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, OTHER_STORE)
 
     products: dict[int, Product] = {}
     units_by_line: list[list[InvUnit]] = []

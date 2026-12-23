@@ -27,6 +27,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from app.database import get_db
+from app.excel import plain
 from app.models import (Agreement, Credit, CreditUnion, Customer, DeductionBatch, Employee, Installment, PaymentMethod,
                         PLoan, PLoanInstallment)
 from app.routers.credits import voucher
@@ -351,7 +352,7 @@ def batch_xlsx(batch_id: int, db: Session = Depends(get_db), _: Employee = Depen
             c.fill = head_fill
             c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         for row in data:
-            ws.append(row)
+            ws.append(plain(ws, row))
             for col in money_cols:
                 ws.cell(ws.max_row, col).number_format = money
         if data:
@@ -377,7 +378,7 @@ def batch_xlsx(batch_id: int, db: Session = Depends(get_db), _: Employee = Depen
     for c in ws[1]:
         c.font = Font(bold=True)
     for row in _ugel_rows(db, b, lines):
-        ws.append(row)
+        ws.append(plain(ws, row))
         ws.cell(ws.max_row, 2).number_format = "@"  # el código modular conserva sus ceros
         for col in (7, 9):
             ws.cell(ws.max_row, col).number_format = "0.00"

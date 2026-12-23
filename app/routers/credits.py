@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session, aliased, joinedload, selectinload
 
 from app.store_scope import check_store, scoped, store_scope
 from app.database import get_db
+from app.excel import plain
 from app.models import (
     Agreement, Credit, CreditUnion, Customer, Employee, InvUnit, InvUnitIdentifier, Installment, Payment, PaymentMethod, Sale, SaleDetail,
     Store, UnitTrackingTemplateLine,
@@ -408,7 +409,7 @@ def export_credits(
                 cell.number_format = fmt
                 v = cell
             row.append(v)
-        ws.append(row)
+        ws.append(plain(ws, row))
     buf = BytesIO()
     wb.save(buf)
     buf.seek(0)
@@ -736,7 +737,7 @@ def export_sales(
                 cell.number_format = fmt
                 v = cell
             row.append(v)
-        ws.append(row)
+        ws.append(plain(ws, row))
     buf = BytesIO()
     wb.save(buf)
     buf.seek(0)

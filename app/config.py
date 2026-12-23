@@ -39,6 +39,9 @@ class Settings(BaseSettings):
 
     # Protección contra fuerza bruta: intentos fallidos permitidos por usuario antes de bloquear
     login_max_attempts: int = 5
+    # … y por conexión (IP). Es más alto porque toda una sede sale a internet con la misma: frena a quien prueba
+    # con muchos usuarios sin dejar fuera a los demás por los errores de uno.
+    login_max_attempts_ip: int = 30
     login_lock_minutes: int = 5
 
     # Usuario administrador inicial (solo para seed de desarrollo)

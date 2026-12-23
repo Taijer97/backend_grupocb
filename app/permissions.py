@@ -4,8 +4,8 @@
 - El rol «Administrador» puede todo, siempre (así nadie deja al sistema sin administrador).
 - Cada pantalla es una fila de `userinterface`; las acciones son ver / agregar / editar / eliminar.
 - Las escrituras de cada módulo y toda la sección de Administración exigen el permiso de su pantalla.
-  Las consultas de datos de referencia (listas para formularios) quedan abiertas a cualquier usuario
-  que haya iniciado sesión; el menú ya oculta las pantallas sin permiso de ver.
+- Las consultas exigen «ver» en alguna de las pantallas que usan esos datos (READS). Solo quedan abiertas las listas
+  de referencia de los formularios (tiendas, convenios, categorías, formas de pago…).
 """
 
 from dataclasses import dataclass, field
@@ -30,6 +30,7 @@ UI = {
     "ventas": 13, "creditos": 14, "contrato": 33, "venta_boleta": 31, "venta_factura": 32,
     "docentes": 16, "instituciones": 17,
     "registros_eliminados": 30, "importar": 40, "menu_inicio": 2, "comisiones": 60, "gastos": 61, "usuarios": 21, "roles": 27, "permisos": 29, "convenios": 34,
+    "estado_apartados": 63, "auditoria": 64,
     "tiendas_admin": 25, "almacenes_admin": 26,
     "procesar_pagos": 24, "rep_por_cobrar": 23, "periodos": 39,
     "stock_almacenes": 35, "stock_tiendas": 36, "monitoreo": 38,
@@ -177,6 +178,13 @@ RULES: dict[tuple[str, str], tuple[tuple[int, ...], str]] = {
     ("PUT", f"{_A}/menu"): ((UI["menu_inicio"],), "edit"),
     ("GET", f"{_A}/occasions"): ((UI["menu_inicio"],), "view"),
     ("PUT", f"{_A}/occasions"): ((UI["menu_inicio"],), "edit"),
+    # Desarrollador
+    ("GET", "/api/dev/modules"): ((UI["estado_apartados"],), "view"),
+    ("PUT", "/api/dev/modules"): ((UI["estado_apartados"],), "edit"),
+    ("GET", "/api/dev/audit"): ((UI["auditoria"],), "view"),
+    ("GET", "/api/dev/audit/options"): ((UI["auditoria"],), "view"),
+    ("GET", "/api/dev/audit/export.xlsx"): ((UI["auditoria"],), "view"),
+    ("GET", "/api/dev/audit/{audit_id}"): ((UI["auditoria"],), "view"),
     ("GET", "/api/icm/workers"): ((UI["comisiones"],), "view"),
     ("GET", "/api/icm/summary"): ((UI["comisiones"],), "view"),
     ("GET", "/api/icm/workers/{worker_id}/statement"): ((UI["comisiones"],), "view"),
@@ -194,11 +202,70 @@ RULES: dict[tuple[str, str], tuple[tuple[int, ...], str]] = {
     ("POST", "/api/expense-periods/send"): ((UI["gastos"],), "add"),
     ("POST", "/api/expense-periods/{period_id}/observe"): (ADMIN_SCREENS, "view"),
     ("POST", "/api/expense-periods/{period_id}/reimburse"): (ADMIN_SCREENS, "view"),
+    # Caja chica: la sede la ve y pide reposición; abrir, cambiar el fondo, entregar y cerrar es del gerente
+    ("GET", "/api/petty-cash"): ((UI["gastos"],) + ADMIN_SCREENS, "view"),
+    ("GET", "/api/petty-cash/{store_id}/kardex"): ((UI["gastos"],) + ADMIN_SCREENS, "view"),
+    ("GET", "/api/petty-cash-moves/{move_id}"): ((UI["gastos"],) + ADMIN_SCREENS, "view"),
+    ("POST", "/api/petty-cash/{store_id}/request"): ((UI["gastos"],), "add"),
+    ("GET", "/api/petty-cash/{store_id}/counts"): ((UI["gastos"],) + ADMIN_SCREENS, "view"),
+    # el arqueo lo hace la sede (add en Gastos) o el gerente: la ruta lo comprueba
+    ("POST", "/api/petty-cash/{store_id}/count"): ((UI["gastos"],) + ADMIN_SCREENS, "view"),
+    ("POST", "/api/petty-cash-counts/{count_id}/resolve"): (ADMIN_SCREENS, "view"),
+    ("POST", "/api/petty-cash/{store_id}/open"): (ADMIN_SCREENS, "view"),
+    ("POST", "/api/petty-cash/{store_id}/fund"): (ADMIN_SCREENS, "view"),
+    ("POST", "/api/petty-cash/{store_id}/close"): (ADMIN_SCREENS, "view"),
+    ("POST", "/api/petty-cash-moves/{move_id}/deliver"): (ADMIN_SCREENS, "view"),
+    ("POST", "/api/petty-cash-moves/{move_id}/observe"): (ADMIN_SCREENS, "view"),
     ("GET", f"{_A}/deleted"): ((UI["registros_eliminados"],), "view"),
     ("GET", f"{_A}/deletion-requests"): ((UI["registros_eliminados"],), "view"),
     ("POST", f"{_A}/deletion-requests/{{request_id}}/approve"): ((UI["registros_eliminados"],), "delete"),
     ("POST", f"{_A}/deletion-requests/{{request_id}}/reject"): ((UI["registros_eliminados"],), "delete"),
 }
+
+
+# Consultas: basta con «ver» en alguna de las pantallas que usan esos datos (la propia y las de los formularios).
+_SALE_FORMS = ("contrato", "venta_boleta", "venta_factura")
+_STOCK = ("stock_compras", "stock_almacenes", "stock_tiendas", "monitoreo")
+READS: dict[str, tuple[str, ...]] = {
+    "/api/products": ("productos", "compras", "movimientos", *_SALE_FORMS, *_STOCK),
+    "/api/products/{product_id}": ("productos", "compras", "movimientos", *_SALE_FORMS, *_STOCK),
+    "/api/suppliers": ("proveedores", "compras"),
+    "/api/suppliers/{supplier_id}": ("proveedores", "compras"),
+    "/api/buys": ("compras",),
+    "/api/buys/export.xlsx": ("compras",),
+    "/api/buys/{buy_id}": ("compras",),
+    "/api/transfers": ("movimientos",),
+    "/api/transfers/{transfer_id}": ("movimientos",),
+    "/api/stock": (*_STOCK, "movimientos", *_SALE_FORMS),
+    "/api/inv/units/available": ("movimientos", *_SALE_FORMS),
+    "/api/stock-monitor/overview": ("monitoreo",),
+    "/api/stock-monitor/products/{product_id}/flow": ("monitoreo",),
+    "/api/stock-monitor/products/{product_id}/units": _STOCK,
+    "/api/trace/units": ("monitoreo", "stock_compras", "creditos", "ventas"),
+    "/api/trace/units/{unit_id}": ("monitoreo", "stock_compras", "creditos", "ventas"),
+    "/api/locations/warehouses": ("stock_almacenes", "almacenes_admin"),
+    "/api/locations/stores": ("stock_tiendas", "tiendas_admin"),
+    "/api/credits": ("creditos",),
+    "/api/credits/export.xlsx": ("creditos",),
+    "/api/credits/{credit_id}": ("creditos", "contrato"),  # tras registrar un contrato se imprime su reporte
+    "/api/customers": (*_SALE_FORMS, "prestamos", "creditos", "docentes"),
+    "/api/customers/{customer_id}/refinanceable": ("contrato",),
+    "/api/sales": ("ventas",),
+    "/api/sales/export.xlsx": ("ventas",),
+    "/api/sales/{sale_id}": ("ventas", "venta_boleta", "venta_factura"),
+    "/api/analytics/sales": ("ventas",),
+    "/api/collections/pending": ("procesar_pagos", "rep_por_cobrar"),
+    "/api/collections/report.xlsx": ("rep_por_cobrar",),
+    "/api/deduction-batches": ("periodos",),
+    "/api/deduction-batches/{batch_id}": ("periodos",),
+    "/api/deduction-batches/{batch_id}/lines": ("periodos",),
+    "/api/deduction-batches/{batch_id}/file.txt": ("periodos",),
+    "/api/deduction-batches/{batch_id}/file.xlsx": ("periodos",),
+    "/api/teachers": ("docentes",),
+    "/api/teachers/{customer_id}": ("docentes",),
+    "/api/workcenters": ("instituciones", "docentes"),
+}
+RULES |= {("GET", path): (tuple(UI[k] for k in screens), "view") for path, screens in READS.items()}
 
 
 def enforce_permissions(

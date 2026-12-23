@@ -7,7 +7,7 @@ En Python se exponen con nombres más claros (p. ej. Product.id -> columna id_pr
 from datetime import date as date_, datetime
 from decimal import Decimal
 
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint, func
+from sqlalchemy import BigInteger, Boolean, Date, DateTime, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -37,7 +37,7 @@ class Employee(Base):
     city: Mapped[str] = mapped_column(String(32), default="")
     address: Mapped[str] = mapped_column(String(256), default="")
     phone_mobile: Mapped[str | None] = mapped_column(String(16))
-    passwd: Mapped[str] = mapped_column(String(32))  # hash MD5 heredado
+    passwd: Mapped[str] = mapped_column(String(255))  # scrypt, o MD5 heredado (ver security.py)
     active: Mapped[bool] = mapped_column(Boolean, default=False)
     add_time: Mapped[datetime] = _add_time()
     upd_time: Mapped[datetime] = _upd_time()
@@ -1109,6 +1109,27 @@ class UserPreference(Base):
     upd_time: Mapped[datetime] = mapped_column(DateTime)
 
 
+class AuditLog(Base):
+    """Desarrollador › Auditoría: quién hizo qué (sql/2026-12-23_auditoria.sql). Solo se agregan filas (ver audit.py)."""
+
+    __tablename__ = "audit_log"
+
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
+    at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    employee_id: Mapped[int | None] = mapped_column("id_employee", Integer)
+    user_name: Mapped[str | None] = mapped_column(String(128))
+    kind: Mapped[str] = mapped_column(String(16))
+    module: Mapped[str] = mapped_column(String(48))
+    title: Mapped[str] = mapped_column(String(160))
+    method: Mapped[str] = mapped_column(String(8))
+    path: Mapped[str] = mapped_column(String(200))
+    status: Mapped[int] = mapped_column(Integer)
+    entity_id: Mapped[int | None] = mapped_column(Integer)
+    ip: Mapped[str | None] = mapped_column(String(45))
+    device: Mapped[str | None] = mapped_column(String(80))
+    changes: Mapped[str | None] = mapped_column(Text)
+
+
 class CommissionRule(Base):
     """Comisiones e Incentivos: % de comisión sobre lo comisionable (monto − deuda refinanciada).
     Sin convenio = regla general; con convenio, vale solo para ese convenio. Rige desde «valid_from»
@@ -1161,6 +1182,71 @@ class Expense(Base):
     void_reason: Mapped[str | None] = mapped_column(String(255))
     void_by: Mapped[str | None] = mapped_column(String(128))
     void_time: Mapped[datetime | None] = mapped_column(DateTime)
+    mode: Mapped[str] = mapped_column(String(16), default="REEMBOLSO", server_default="REEMBOLSO")  # REEMBOLSO o CAJA
+    move_id: Mapped[int | None] = mapped_column("id_petty_cash_move", Integer)  # reposición o cierre que lo incluye
+
+
+class PettyCash(Base):
+    """Caja chica de una sede (sql/2026-12-22_caja_chica.sql). Sin fila o inactiva: la sede trabaja con reembolso."""
+
+    __tablename__ = "petty_cash"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    store_id: Mapped[int] = mapped_column("id_store", Integer, unique=True)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    fund: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=0)
+    opened_on: Mapped[date_] = mapped_column(Date)  # los gastos desde esta fecha salen de la caja
+    upd_by: Mapped[str | None] = mapped_column(String(128))
+    upd_time: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class PettyCashMove(Base):
+    """Dinero que entra o sale de la caja sin ser un gasto: APERTURA, AUMENTO, REDUCCION, REPOSICION, AJUSTE, CIERRE."""
+
+    __tablename__ = "petty_cash_move"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    store_id: Mapped[int] = mapped_column("id_store", Integer, index=True)
+    type: Mapped[str] = mapped_column(String(16))
+    status: Mapped[str] = mapped_column(String(16), default="HECHO")  # PENDIENTE, HECHO, OBSERVADO
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2))  # positivo entra, negativo sale
+    date: Mapped[date_ | None] = mapped_column(Date)
+    method: Mapped[str | None] = mapped_column(String(16))
+    reference: Mapped[str | None] = mapped_column(String(64))
+    note: Mapped[str | None] = mapped_column(String(500))
+    observation: Mapped[str | None] = mapped_column(String(500))
+    add_by: Mapped[str | None] = mapped_column(String(128))
+    add_by_id: Mapped[int | None] = mapped_column("id_add_by", Integer)
+    add_time: Mapped[datetime] = mapped_column(DateTime)
+    decided_by: Mapped[str | None] = mapped_column(String(128))
+    decided_time: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class PettyCashCount(Base):
+    """Arqueo: dinero contado en la caja frente al saldo (sql/2026-12-22_arqueo_caja.sql).
+
+    CUADRADO: sin diferencia. PENDIENTE: el gerente debe decidir. AJUSTADO: el saldo pasó a lo contado.
+    MANTENIDO: el saldo no cambió (la sede repone o aclara). REEMPLAZADO: se volvió a contar antes de decidir.
+    """
+
+    __tablename__ = "petty_cash_count"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    store_id: Mapped[int] = mapped_column("id_store", Integer, index=True)
+    status: Mapped[str] = mapped_column(String(16))
+    expected: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    counted: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    difference: Mapped[Decimal] = mapped_column(Numeric(12, 2))  # positivo sobra, negativo falta
+    digital: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=0)
+    detail: Mapped[str | None] = mapped_column(String(500))  # JSON: billete o moneda → cantidad
+    note: Mapped[str | None] = mapped_column(String(500))
+    add_by: Mapped[str | None] = mapped_column(String(128))
+    add_by_id: Mapped[int | None] = mapped_column("id_add_by", Integer)
+    add_time: Mapped[datetime] = mapped_column(DateTime)
+    decision_note: Mapped[str | None] = mapped_column(String(500))
+    decided_by: Mapped[str | None] = mapped_column(String(128))
+    decided_time: Mapped[datetime | None] = mapped_column(DateTime)
+    move_id: Mapped[int | None] = mapped_column("id_petty_cash_move", Integer)
 
 
 class ExpensePeriod(Base):

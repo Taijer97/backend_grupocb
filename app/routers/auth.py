@@ -2,6 +2,7 @@ import hmac
 import logging
 import time
 from threading import Lock
+from typing import Annotated
 
 import json
 from datetime import datetime, timedelta
@@ -16,13 +17,17 @@ from app.database import get_db
 from app.models import Access, Employee, Profile, Store, UserPreference
 from app.permissions import user_perms
 from app.schemas import ApiResponse, LoginIn, TokenOut, UserOut, UserPermsOut
-from app.security import create_access_token, get_current_user, hash_password, verify_password
+from app.security import (
+    MIN_PASSWORD, create_access_token, easy_password, get_current_user, hash_password, is_strong, strong_allowed, verify_password,
+    waste_time,
+)
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 log = logging.getLogger("gnsis.auth")
 settings = get_settings()
 
 WRONG = "Usuario o contraseña incorrectos"
+EASY = "Esa contraseña es muy fácil de adivinar. Elige otra que no sea común ni tu usuario, DNI o celular."
 
 
 class _Throttle:
@@ -44,8 +49,9 @@ class _Throttle:
             for k in keys:
                 fails = self._recent(k, now)
                 self._fails[k] = fails
-                if len(fails) >= settings.login_max_attempts:
-                    wait = max(wait, int(settings.login_lock_minutes * 60 - (now - fails[0])) + 1)
+                limit = settings.login_max_attempts_ip if k.startswith("ip:") else settings.login_max_attempts
+                if len(fails) >= limit:
+                    wait = max(wait, int(settings.login_lock_minutes * 60 - (now - fails[-limit])) + 1)
             return wait
 
     def fail(self, keys: list[str]) -> None:
@@ -84,6 +90,9 @@ def _dev_login_ok(username: str, password: str) -> bool:
 
 @router.post("/login", response_model=ApiResponse[TokenOut])
 def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
+    user = _find_user(db, body.username)
+    if user:
+        request.state.audit_user = (user.id, user.fullname)  # para la auditoría, entre o no
     ip = request.client.host if request.client else "?"
     keys = [f"user:{body.username.strip().lower()}", f"ip:{ip}"]
     wait = throttle.retry_after(keys)
@@ -93,9 +102,10 @@ def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
                             f"Demasiados intentos fallidos. Vuelve a intentar en {minutes} min.",
                             headers={"Retry-After": str(wait)})
 
-    user = _find_user(db, body.username)
     dev = user is not None and _dev_login_ok(body.username, body.password)
     if user is None or not (dev or verify_password(body.password, user.passwd)):
+        if user is None or not is_strong(user.passwd):
+            waste_time()
         throttle.fail(keys)
         log.info("Login fallido para %r desde %s", body.username, ip)
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, WRONG)
@@ -106,11 +116,16 @@ def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
     temp = None if dev else temp_password(db, user.id)
     if temp and temp["expires"] < datetime.now().isoformat(timespec="seconds"):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Tu contraseña provisional venció. Pide otra al administrador.")
-    throttle.clear(keys)
+    throttle.clear(keys[:1])  # solo los del usuario: entrar bien no borra los intentos contra otros desde la misma conexión
     if dev:
         log.warning("ACCESO DE DESARROLLO: %s (id %s) entró con DEV_LOGIN_PASSWORD desde %s", user.fullname, user.id, ip)
-    token = create_access_token(user.id, temporary=bool(temp))
-    return ApiResponse(data=TokenOut(access_token=token, user=_user_out(db, user, must_change=bool(temp))))
+    must_change = bool(temp) or (not dev and easy_password(body.password, user))  # muy fácil: la cambia antes de seguir
+    if not dev and not is_strong(user.passwd) and strong_allowed():  # formato anterior: se mejora sin que lo note
+        user.passwd = hash_password(body.password)
+        db.commit()
+        db.refresh(user)
+    token = create_access_token(user, temporary=must_change)
+    return ApiResponse(data=TokenOut(access_token=token, user=_user_out(db, user, must_change=must_change)))
 
 
 def _user_out(db: Session, user: Employee, must_change: bool = False) -> UserOut:
@@ -210,7 +225,7 @@ class ProfileIn(BaseModel):
 
 class OwnPasswordIn(BaseModel):
     current: str = Field(default="", max_length=64)  # no se pide si entró con contraseña provisional
-    new: str = Field(min_length=6, max_length=64)
+    new: str = Field(min_length=MIN_PASSWORD, max_length=64)
 
 
 def _profile(db: Session, user: Employee) -> ProfileOut:
@@ -278,12 +293,14 @@ def change_own_password(body: OwnPasswordIn, request: Request, user: Employee = 
         raise HTTPException(status.HTTP_400_BAD_REQUEST,
                             "La nueva contraseña debe ser distinta de la provisional." if temporary
                             else "La nueva contraseña debe ser distinta de la actual.")
+    if easy_password(body.new, user):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, EASY)
     throttle.clear(keys)
     user.passwd = hash_password(body.new)
     user.upd_by = user.fullname[:45]
     set_temp_password(db, user.id, None)
     db.commit()
-    return ApiResponse(data=PasswordChanged(access_token=create_access_token(user.id)))
+    return ApiResponse(data=PasswordChanged(access_token=create_access_token(user)))
 
 
 # ---------------------------------------------------------------- Apartados anclados en Inicio (por usuario)
@@ -322,6 +339,60 @@ def set_pins(body: PinsIn, user: Employee = Depends(get_current_user), db: Sessi
     pref.upd_time = datetime.now()
     db.commit()
     return ApiResponse(data=paths)
+
+
+# ---------------------------------------------------------------- Recorrido de bienvenida (una vez por usuario)
+
+class TourOut(BaseModel):
+    seen: bool  # ya lo terminó o lo saltó, en cualquier equipo
+    newcomer: bool  # nunca usó el sistema (no ancló nada ni eligió tienda): el recorrido empieza solo
+
+
+@router.get("/tour", response_model=ApiResponse[TourOut])
+def get_tour(user: Employee = Depends(get_current_user), db: Session = Depends(get_db)):
+    keys = set(db.scalars(select(UserPreference.key).where(
+        UserPreference.employee_id == user.id, UserPreference.key.in_(("tour", "pins", "store")))))
+    return ApiResponse(data=TourOut(seen="tour" in keys, newcomer=not keys))
+
+
+@router.put("/tour", response_model=ApiResponse[TourOut])
+def set_tour_seen(user: Employee = Depends(get_current_user), db: Session = Depends(get_db)):
+    pref = db.get(UserPreference, (user.id, "tour"))
+    if pref is None:
+        pref = UserPreference(employee_id=user.id, key="tour", value_json="1")
+        db.add(pref)
+    pref.upd_time = datetime.now()
+    db.commit()
+    return ApiResponse(data=TourOut(seen=True, newcomer=False))
+
+
+# ---------------------------------------------------------------- Primeros pasos en Inicio (avance por usuario)
+
+class StepsState(BaseModel):
+    done: list[Annotated[str, Field(pattern=r"^[a-z0-9-]{1,24}$")]] = Field(default=[], max_length=40)  # tareas vistas
+    hidden: bool = False  # quitó la tarjeta
+
+
+@router.get("/steps", response_model=ApiResponse[StepsState])
+def get_steps(user: Employee = Depends(get_current_user), db: Session = Depends(get_db)):
+    pref = db.get(UserPreference, (user.id, "steps"))
+    try:
+        return ApiResponse(data=StepsState.model_validate_json(pref.value_json) if pref else StepsState())
+    except ValueError:  # guardado ilegible: empieza de nuevo
+        return ApiResponse(data=StepsState())
+
+
+@router.put("/steps", response_model=ApiResponse[StepsState])
+def set_steps(body: StepsState, user: Employee = Depends(get_current_user), db: Session = Depends(get_db)):
+    body.done = list(dict.fromkeys(body.done))
+    pref = db.get(UserPreference, (user.id, "steps"))
+    if pref is None:
+        pref = UserPreference(employee_id=user.id, key="steps")
+        db.add(pref)
+    pref.value_json = body.model_dump_json()
+    pref.upd_time = datetime.now()
+    db.commit()
+    return ApiResponse(data=body)
 
 
 # ---------------------------------------------------------------- Tienda designada (con la que trabaja el usuario)

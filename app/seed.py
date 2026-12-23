@@ -263,6 +263,7 @@ SCREENS = [
     (39, 22, "Generar Planillas"), (24, 22, "Procesar pagos"), (23, 22, "Rep. créditos por cobrar"),
     (35, 28, "Stock > Almacenes"), (36, 28, "Stock > Tiendas"), (38, 28, "Monitoreo"),
     (61, 1, "Gastos de oficina"),
+    (62, 1, "Desarrollador"), (63, 62, "Estado de apartados"), (64, 62, "Auditoría"),
 ]
 
 

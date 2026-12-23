@@ -28,7 +28,8 @@ from sqlalchemy import exists, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.services.ploan_collect import pending_loan_rows, process_loan_items
-from app.database import get_db
+from app.database import get_db, parallel
+from app.excel import plain
 from app.models import (
     Agreement, Credit, CreditUnion, Customer, Discount, Employee, Installment, InstallmentComp, Payment, PaymentMethod,
     Store,
@@ -82,8 +83,13 @@ def _pending_rows(db: Session, year: int, month: int, agreement_id: int | None, 
     end = date(year, month, calendar.monthrange(year, month)[1])
     paid, disc = _paid_col().label("paid"), _disc_col().label("disc")
     stmt = (
-        select(Installment, Credit, Customer.dni, Customer.ca_modularcode, Store.name, Agreement.shortname,
-               PaymentMethod.name, paid, disc)
+        # Solo las columnas que se usan: con miles de filas, traer los objetos completos (notas…) tarda más que la consulta
+        select(Installment.id, Installment.num, Installment.additional, Installment.date, Installment.year, Installment.month,
+               Installment.amount, Credit.id.label("credit_id"), Credit.num_installments, Credit.voucher_series,
+               Credit.voucher_num, Credit.customer_id, Credit.cus_name, Credit.cus_idn, Customer.dni,
+               Customer.ca_modularcode, Store.name.label("store"), Agreement.shortname.label("agreement"),
+               PaymentMethod.name.label("method"), paid, disc)
+        .select_from(Installment)
         .join(Credit, Credit.id == Installment.credit_id)
         .join(Customer, Customer.id == Credit.customer_id)
         .join(Store, Store.id == Credit.store_id)
@@ -99,7 +105,8 @@ def _pending_rows(db: Session, year: int, month: int, agreement_id: int | None, 
     if agreement_id:
         stmt = stmt.where(Installment.agreement_id == agreement_id)
     if paymentmethod_id:
-        stmt = stmt.where(Installment.paymentmethod_id == paymentmethod_id)
+        # «+ 0» evita el índice por forma de pago: casi todas las cuotas son de planilla y usarlo duplica el tiempo
+        stmt = stmt.where(Installment.paymentmethod_id + 0 == paymentmethod_id)
     if store_id:
         stmt = stmt.where(Credit.store_id == store_id)
     if agreement_ids is not None:
@@ -114,33 +121,36 @@ def _pending_rows(db: Session, year: int, month: int, agreement_id: int | None, 
         else:
             like = f"%{term}%"
             stmt = stmt.where(or_(Credit.cus_name.ilike(like), Customer.fullname1.ilike(like)))
-    stmt = stmt.order_by(Credit.cus_name, Installment.date, Installment.num)
+    stmt = stmt.order_by(Credit.cus_name, Installment.date, Installment.num, Installment.id)
     if limit:
         stmt = stmt.limit(limit + 1)
     rows = db.execute(stmt).all()
 
     # Deuda vencida de meses anteriores, por crédito
-    credit_ids = [] if include_overdue else list({r[1].id for r in rows})  # con atrasadas ya están en la lista
+    credit_ids = [] if include_overdue else list({r.credit_id for r in rows})  # con atrasadas ya están en la lista
     previous: dict[int, Decimal] = {}
-    for chunk in (credit_ids[i:i + 1000] for i in range(0, len(credit_ids), 1000)):
-        rem = Installment.amount - _paid_col() - _disc_col()
-        for cid, total in db.execute(
+    rem = Installment.amount - _paid_col() - _disc_col()
+
+    def debts(chunk: list[int]):
+        return lambda s: s.execute(
             select(Installment.credit_id, func.sum(rem))
             .where(Installment.credit_id.in_(chunk), Installment.closed.is_(False), Installment.date < start, rem > 0)
-            .group_by(Installment.credit_id)
-        ):
-            previous[cid] = Decimal(total).quantize(CENT)
+            .group_by(Installment.credit_id)).all()
+
+    chunks = [credit_ids[i:i + 1000] for i in range(0, len(credit_ids), 1000)]
+    for part in parallel(db, *(debts(c) for c in chunks)):
+        previous.update((cid, Decimal(total).quantize(CENT)) for cid, total in part)
 
     out = []
-    for i, c, dni, codmod, store, agreement, method, p, d in rows:
-        p, d = Decimal(p).quantize(CENT), Decimal(d).quantize(CENT)
-        prev = ZERO if include_overdue else previous.get(c.id, ZERO)
+    for r in rows:
+        p, d = Decimal(r.paid).quantize(CENT), Decimal(r.disc).quantize(CENT)
+        prev = ZERO if include_overdue else previous.get(r.credit_id, ZERO)
         out.append(PendingInstallmentOut(
-            id=i.id, credit_id=c.id, num=i.num, num_installments=c.num_installments or 0, additional=bool(i.additional),
-            date=i.date, year=i.year, month=i.month, contract=voucher(c.voucher_series, c.voucher_num),
-            customer_id=c.customer_id, customer=c.cus_name, dni=dni or c.cus_idn, codmod=codmod, store_name=store,
-            agreement=agreement, paymentmethod=method, amount=i.amount, paid_amount=p, discounted_amount=d,
-            pending=(i.amount - p - d).quantize(CENT), previous_debt=prev,
+            id=r.id, credit_id=r.credit_id, num=r.num, num_installments=r.num_installments or 0, additional=bool(r.additional),
+            date=r.date, year=r.year, month=r.month, contract=voucher(r.voucher_series, r.voucher_num),
+            customer_id=r.customer_id, customer=r.cus_name, dni=r.dni or r.cus_idn, codmod=r.ca_modularcode,
+            store_name=r.store, agreement=r.agreement, paymentmethod=r.method, amount=r.amount, paid_amount=p,
+            discounted_amount=d, pending=(r.amount - p - d).quantize(CENT), previous_debt=prev,
         ))
     return out
 
@@ -334,13 +344,13 @@ def process_report(body: ProcessReportIn, _: Employee = Depends(get_current_user
     wb = Workbook()
     ws = wb.active
     ws.title = "Resumen"
-    ws.append([body.title])
+    ws.append(plain(ws, [body.title]))
     ws["A1"].font = Font(bold=True, size=14)
     if body.subtitle:
-        ws.append([body.subtitle])
+        ws.append(plain(ws, [body.subtitle]))
     ws.append([])
     for item in body.summary:
-        ws.append([item.label, item.value])
+        ws.append(plain(ws, [item.label, item.value]))
         if item.money:
             ws.cell(ws.max_row, 2).number_format = "#,##0.00"
     ws.column_dimensions["A"].width = 48
@@ -356,17 +366,17 @@ def process_report(body: ProcessReportIn, _: Employee = Depends(get_current_user
             n += 1
         used.add(name)
         sh = wb.create_sheet(name)
-        sh.append([sec.title])
+        sh.append(plain(sh, [sec.title]))
         sh["A1"].font = Font(bold=True, size=12)
-        sh.append(sec.columns)
+        sh.append(plain(sh, sec.columns))
         for cell in sh[2]:
             cell.font = Font(bold=True, color="FFFFFF")
             cell.fill = fill
             cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         for row in sec.rows:
-            sh.append(row)
+            sh.append(plain(sh, row))
         if sec.total_row:
-            sh.append(sec.total_row)
+            sh.append(plain(sh, sec.total_row))
             for cell in sh[sh.max_row]:
                 cell.font = Font(bold=True)
                 cell.border = Border(top=Side(style="thin"))
@@ -427,10 +437,10 @@ def report(
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
     money = '#,##0.00'
     for n, r in enumerate(rows, 1):
-        ws.append([n, r.codmod or "", r.dni or "", r.customer, r.agreement or "", r.contract,
+        ws.append(plain(ws, [n, r.codmod or "", r.dni or "", r.customer, r.agreement or "", r.contract,
                    f"{r.num}{'A' if r.additional else ''}/{r.num_installments}" if r.num_installments else str(r.num),
                    r.date, float(r.amount), float(r.paid_amount), float(r.discounted_amount), float(r.pending),
-                   float(r.previous_debt), float(r.pending + r.previous_debt)])
+                   float(r.previous_debt), float(r.pending + r.previous_debt)]))
         ws.cell(ws.max_row, 8).number_format = "DD/MM/YYYY"
         for col in range(9, 15):
             ws.cell(ws.max_row, col).number_format = money

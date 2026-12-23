@@ -6,6 +6,7 @@
 - Rendición mensual: a fin de mes la sede envía sus gastos al gerente (quien tiene acceso a Administración); desde
   ese momento el mes queda bloqueado. El gerente la observa (vuelve a abrirse para corregir) o registra el reembolso
   y la cierra.
+- La sede que trabaja con caja chica (routers/petty_cash.py) no rinde: sus gastos salen del fondo.
 """
 
 from collections import defaultdict
@@ -22,6 +23,7 @@ from sqlalchemy.orm import Session
 from app.database import SessionLocal, get_db
 from app.models import Employee, Expense, ExpenseCategory, ExpensePeriod, Store
 from app.permissions import ADMIN_SCREENS, user_perms
+from app.petty_cash import CAJA, REEMBOLSO, check_balance, get_box, mode_for
 from app.realtime import realtime
 from app.schemas import ApiList, ApiResponse
 from app.security import get_current_user
@@ -33,6 +35,7 @@ DEFAULT_CATEGORIES = ["Útiles de oficina", "Servicios (luz, agua, internet, tel
                       "Mantenimiento", "Otros"]
 VoucherType = Literal["BOLETA", "FACTURA", "RECIBO", "TICKET", "SIN"]
 PayMethod = Literal["EFECTIVO", "TRANSFERENCIA", "YAPE/PLIN", "TARJETA"]
+Mode = Literal["REEMBOLSO", "CAJA"]
 
 
 def ensure_default_categories() -> None:
@@ -153,6 +156,8 @@ class ExpenseOut(BaseModel):
     void_reason: str | None
     void_by: str | None
     void_time: datetime | None
+    mode: str  # REEMBOLSO o CAJA
+    move_id: int | None  # reposición o cierre de caja que lo incluye: ya no se cambia
 
 
 class ExpenseList(ApiList[ExpenseOut]):
@@ -168,10 +173,10 @@ def _out(e: Expense, store: str, cat: str) -> ExpenseOut:
                       description=e.description, amount=e.amount, voucher_type=e.voucher_type, voucher_number=e.voucher_number,
                       payee=e.payee, payee_doc=e.payee_doc, payment_method=e.payment_method, note=e.note, add_by=e.add_by,
                       add_time=e.add_time, upd_by=e.upd_by, upd_time=e.upd_time, voided=e.voided, void_reason=e.void_reason,
-                      void_by=e.void_by, void_time=e.void_time)
+                      void_by=e.void_by, void_time=e.void_time, mode=e.mode, move_id=e.move_id)
 
 
-def _base(store_id, category_id, date_from, date_to, q, voided: bool | None):
+def _base(store_id, category_id, date_from, date_to, q, voided: bool | None, mode: str | None = None):
     stmt = (select(Expense, Store.name, ExpenseCategory.name)
             .join(Store, Store.id == Expense.store_id).join(ExpenseCategory, ExpenseCategory.id == Expense.category_id))
     if store_id is not None:
@@ -184,6 +189,8 @@ def _base(store_id, category_id, date_from, date_to, q, voided: bool | None):
         stmt = stmt.where(Expense.date <= date_to)
     if voided is not None:
         stmt = stmt.where(Expense.voided.is_(voided))
+    if mode:
+        stmt = stmt.where(Expense.mode == mode)
     if q and q.strip():
         like = f"%{q.strip()}%"
         stmt = stmt.where(or_(Expense.description.ilike(like), Expense.payee.ilike(like), Expense.voucher_number.ilike(like),
@@ -199,6 +206,7 @@ def list_expenses(
     date_to: date | None = None,
     q: str | None = None,
     voided: bool | None = Query(False, description="False: vigentes (por defecto); True: anulados; sin valor: todos"),
+    mode: Mode | None = None,
     page: int = Query(1, ge=1),
     take: int = Query(50, ge=1, le=500),
     scope: int | None = Depends(store_scope),
@@ -206,7 +214,7 @@ def list_expenses(
     _: Employee = Depends(get_current_user),
 ):
     store_id = scoped(store_id, scope)
-    base = _base(store_id, category_id, date_from, date_to, q, voided)
+    base = _base(store_id, category_id, date_from, date_to, q, voided, mode)
     sub = base.with_only_columns(Expense.id, Expense.amount, Expense.voided).subquery()
     # el total suma solo los vigentes (aunque se muestren también los anulados)
     total, amount = db.execute(select(func.count(), func.coalesce(func.sum(
@@ -255,6 +263,22 @@ def _check_open(db: Session, store_id: int, d: date) -> None:
                             f"La rendición de {_month_name(d.year, d.month)} de esta sede {what}: sus gastos ya no se pueden cambiar")
 
 
+def _lock(db: Session, e: Expense):
+    """Bloquea la caja de la sede y el gasto, y los relee: nadie puede pedir la reposición mientras se cambia."""
+    box = get_box(db, e.store_id, lock=True)
+    db.refresh(e, with_for_update=True)
+    return box
+
+
+def _check_changeable(db: Session, e: Expense) -> None:
+    """400 si el gasto ya está en una rendición enviada o en una reposición de caja."""
+    if e.mode != CAJA:
+        _check_open(db, e.store_id, e.date)
+    elif e.move_id is not None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            "Este gasto ya está incluido en una reposición o cierre de caja: no se puede cambiar")
+
+
 def _one(db: Session, e: Expense) -> ExpenseOut:
     return _out(e, db.scalar(select(Store.name).where(Store.id == e.store_id)) or "",
                 db.scalar(select(ExpenseCategory.name).where(ExpenseCategory.id == e.category_id)) or "")
@@ -263,8 +287,12 @@ def _one(db: Session, e: Expense) -> ExpenseOut:
 @router.post("/expenses", response_model=ApiResponse[ExpenseOut], status_code=201)
 def create_expense(body: ExpenseIn, db: Session = Depends(get_db), user: Employee = Depends(get_current_user)):
     _check(db, body, user)
-    _check_open(db, body.store_id, body.date)
-    e = Expense(**body.model_dump(), add_by=user.fullname, add_time=datetime.now())
+    mode = mode_for(get_box(db, body.store_id, lock=True), body.date)
+    if mode == CAJA:
+        check_balance(db, body.store_id, body.amount)
+    else:
+        _check_open(db, body.store_id, body.date)
+    e = Expense(**body.model_dump(), mode=mode, add_by=user.fullname, add_time=datetime.now())
     db.add(e)
     db.commit()
     return ApiResponse(data=_one(db, e))
@@ -274,11 +302,21 @@ def create_expense(body: ExpenseIn, db: Session = Depends(get_db), user: Employe
 def update_expense(expense_id: int, body: ExpenseIn, scope: int | None = Depends(store_scope),
                    db: Session = Depends(get_db), user: Employee = Depends(get_current_user)):
     e = _get(db, expense_id, scope)
+    box = _lock(db, e)
     if e.voided:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "El gasto está anulado")
     _check(db, body, user)
-    _check_open(db, e.store_id, e.date)
-    _check_open(db, body.store_id, body.date)
+    _check_changeable(db, e)
+    mode = e.mode  # el gasto conserva su forma, salvo que pase a otra sede
+    if body.store_id != e.store_id:
+        mode = mode_for(get_box(db, body.store_id, lock=True), body.date)
+    elif mode == CAJA and box is not None and body.date < box.opened_on:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "La caja chica se abrió después de esa fecha")
+    if mode == CAJA:
+        check_balance(db, body.store_id, body.amount, without=e.id)
+    else:
+        _check_open(db, body.store_id, body.date)
+    e.mode = mode
     for k, v in body.model_dump().items():
         setattr(e, k, v)
     e.upd_by, e.upd_time = user.fullname, datetime.now()
@@ -290,9 +328,10 @@ def update_expense(expense_id: int, body: ExpenseIn, scope: int | None = Depends
 def void_expense(expense_id: int, body: VoidIn, scope: int | None = Depends(store_scope),
                  db: Session = Depends(get_db), user: Employee = Depends(get_current_user)):
     e = _get(db, expense_id, scope)
+    _lock(db, e)
     if e.voided:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "El gasto ya está anulado")
-    _check_open(db, e.store_id, e.date)
+    _check_changeable(db, e)
     e.voided, e.void_reason, e.void_by, e.void_time = True, _clean(body.reason), user.fullname, datetime.now()
     db.commit()
     return ApiResponse(data=_one(db, e))
@@ -332,6 +371,7 @@ def expense_report(
     date_to: date,
     store_id: int | None = None,
     category_id: int | None = None,
+    mode: Mode | None = None,
     scope: int | None = Depends(store_scope),
     db: Session = Depends(get_db),
     _: Employee = Depends(get_current_user),
@@ -340,9 +380,9 @@ def expense_report(
     if date_to < date_from:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "La fecha final es anterior a la inicial")
     store_id = scoped(store_id, scope)
-    rows = db.execute(_base(store_id, category_id, date_from, date_to, None, False)
+    rows = db.execute(_base(store_id, category_id, date_from, date_to, None, False, mode)
                       .order_by(Store.name, Expense.date, Expense.id)).all()
-    voided_count = db.scalar(_base(store_id, category_id, date_from, date_to, None, True)
+    voided_count = db.scalar(_base(store_id, category_id, date_from, date_to, None, True, mode)
                              .with_only_columns(func.count(Expense.id))) or 0
     cats: dict[str, list] = defaultdict(lambda: [Decimal(0), 0])
     blocks: dict[int, StoreBlock] = {}
@@ -362,7 +402,9 @@ def expense_report(
         b.categories = groups(per_store_cat[sid])
     store_name = db.scalar(select(Store.name).where(Store.id == store_id)) if store_id is not None else None
     period = None
-    if (store_id is not None and category_id is None and date_from.day == 1 and (date_from.year, date_from.month) == (date_to.year, date_to.month)
+    # con gastos de caja en la hoja el total no es el rendido: no lleva los datos ni el sello del reembolso
+    if (all(e.mode == REEMBOLSO for e, _s, _c in rows) and mode != CAJA
+            and store_id is not None and category_id is None and date_from.day == 1 and (date_from.year, date_from.month) == (date_to.year, date_to.month)
             and date_to.day == calendar.monthrange(date_to.year, date_to.month)[1]):
         p = db.scalar(select(ExpensePeriod).where(ExpensePeriod.store_id == store_id, ExpensePeriod.year == date_from.year,
                                                   ExpensePeriod.month == date_from.month))
@@ -427,10 +469,10 @@ def _is_manager(db: Session, user: Employee) -> bool:
 
 
 def _month_totals(db: Session, store_id: int | None, year: int, month: int | None) -> dict[tuple[int, int], tuple[Decimal, int]]:
-    """(sede, mes) → (total de gastos vigentes, cantidad)."""
+    """(sede, mes) → (total de gastos vigentes por reembolsar, cantidad)."""
     start = date(year, month or 1, 1)
     end = date(year, month or 12, calendar.monthrange(year, month or 12)[1])
-    stmt = select(Expense.store_id, Expense.date, Expense.amount).where(Expense.voided.is_(False), Expense.date >= start,
+    stmt = select(Expense.store_id, Expense.date, Expense.amount).where(Expense.voided.is_(False), Expense.mode == REEMBOLSO, Expense.date >= start,
                                                                        Expense.date <= end)
     if store_id is not None:
         stmt = stmt.where(Expense.store_id == store_id)
@@ -507,7 +549,7 @@ def send_period(body: SendIn, db: Session = Depends(get_db), user: Employee = De
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Esta rendición ya se envió" if p.status == "ENVIADA" else "Este mes ya está cerrado")
     amount, count = _month_totals(db, body.store_id, body.year, body.month).get((body.store_id, body.month), (Decimal(0), 0))
     if count == 0:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "No hay gastos en ese mes para rendir")
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "No hay gastos por reembolsar en ese mes")
     if p is None:
         p = ExpensePeriod(store_id=body.store_id, year=body.year, month=body.month)
         db.add(p)

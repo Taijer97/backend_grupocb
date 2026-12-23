@@ -3,20 +3,17 @@
 import asyncio
 import json
 
-import jwt
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app.config import get_settings
 from app.database import SessionLocal, get_db
 from app.models import Employee
 from app.permissions import user_perms
 from app.realtime import Client, can_see, is_own, realtime
-from app.security import get_current_user
+from app.security import get_current_user, session_user
 
 router = APIRouter(tags=["tiempo real"])
-settings = get_settings()
 
 
 class NotificationOut(BaseModel):
@@ -60,18 +57,11 @@ def mark_seen(user: Employee = Depends(get_current_user)):
 
 def _auth(token: str):
     """Usuario y permisos del token (el primer mensaje del socket, para no ponerlo en la URL)."""
-    try:
-        payload = jwt.decode(token, settings.jwt_secret, algorithms=[settings.jwt_algorithm])
-        user_id = int(payload["sub"])
-    except (jwt.PyJWTError, KeyError, ValueError):
-        return None
-    if payload.get("pwd") == "tmp":  # contraseña provisional: aún no puede usar el sistema
-        return None
     with SessionLocal() as db:
-        user = db.get(Employee, user_id)
-        if user is None or not user.active:
+        session = session_user(db, token)
+        if session is None or session[1]:  # con contraseña provisional aún no puede usar el sistema
             return None
-        return user.id, user_perms(db, user.id)
+        return session[0].id, user_perms(db, session[0].id)
 
 
 @router.websocket("/ws")
@@ -81,7 +71,8 @@ async def ws(socket: WebSocket):
     await socket.accept()
     try:
         first = json.loads(await asyncio.wait_for(socket.receive_text(), timeout=10))
-        who = await asyncio.to_thread(_auth, str(first.get("token", ""))) if first.get("type") == "auth" else None
+        token = str(first.get("token", ""))
+        who = await asyncio.to_thread(_auth, token) if first.get("type") == "auth" else None
     except WebSocketDisconnect:
         return  # cerró la pestaña o recargó antes de identificarse: ya no hay a quién responder
     except (asyncio.TimeoutError, ValueError):
@@ -98,6 +89,9 @@ async def ws(socket: WebSocket):
         while True:
             msg = json.loads(await socket.receive_text())
             if msg.get("type") == "ping":
+                if await asyncio.to_thread(_auth, token) is None:  # venció, cambió la contraseña o lo desactivaron
+                    await socket.close(code=4000, reason="Sesión terminada")  # vuelve a conectar si tiene una sesión nueva
+                    break
                 await socket.send_text('{"type":"pong"}')
     except (WebSocketDisconnect, ValueError, RuntimeError):
         pass

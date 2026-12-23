@@ -15,6 +15,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.database import get_db
+from app.excel import plain
 from app.models import Agreement, CommissionRule, Credit, Employee, Sale, SaleDetail
 from app.routers.credits import voucher
 from app.security import get_current_user
@@ -185,9 +186,9 @@ def statement_xlsx(worker_id: int, start: date = Query(..., alias="startDate"), 
         c.fill = PatternFill("solid", fgColor="1A56C4")
         c.alignment = Alignment(horizontal="center")
     for i in st.items:
-        ws.append([i.no, i.transaction_date, i.credit_id, i.contract, i.customer_document, i.customer_name, i.agreement,
+        ws.append(plain(ws, [i.no, i.transaction_date, i.credit_id, i.contract, i.customer_document, i.customer_name, i.agreement,
                    float(i.transaction_amount), float(i.non_commissionable), float(i.commissionable), float(i.rate),
-                   float(i.commission)])
+                   float(i.commission)]))
     ws.append(["", "", "", "", "", "TOTALES", "", float(st.total_amount), float(st.total_non_commissionable),
                float(st.total_commissionable), "", float(st.total_commission)])
     ws[ws.max_row][5].font = Font(bold=True)

@@ -41,7 +41,7 @@ from app.schemas import (
 )
 from app.security import get_current_user
 from app.services.credits import credit_aggregates, debt_expr, installment_rows
-from app.permissions import UI
+from app.permissions import UI, user_perms
 from app.realtime import realtime
 from app.services.deletions import DeletionRequestOut, ReasonIn, create_request, to_out as deletion_out
 from app.services.inventory import _audit, stock_out_sale
@@ -544,6 +544,9 @@ def create_sale(body: SaleIn, db: Session = Depends(get_db), user: Employee = De
     bad = lambda m: HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, m)  # noqa: E731
     _own_store(body.store_id, scope)
     kind = "boleta" if body.voucher_type == "T" else "factura"
+    # la regla general acepta cualquiera de las dos pantallas: aquí se exige la del comprobante que se registra
+    if not user_perms(db, user.id).allows((UI["venta_boleta" if body.voucher_type == "T" else "venta_factura"],), "add"):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, f"Tu rol no tiene permiso para registrar ventas con {kind}.")
     store, location = _store_location(db, body.store_id)
     pack_id = (_current_pack(db, "CURRENT_TICKET_VOUCHERPACK_ID", "BOLETA") if body.voucher_type == "T"
                else _current_pack(db, "CURRENT_INVOICE_VOUCHERPACK_ID", "FACTURA"))

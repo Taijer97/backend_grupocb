@@ -15,14 +15,15 @@ from app.database import get_db, parallel
 from app.models import (
     Access, Agreement, Buy, Credit, CreditAudit, DeletionRequest, Employee, Permission, Profile, Sale, Store, Supplier, UserInterface,
 )
-from app.permissions import ADMIN_ROLE, ACTIONS
+from app.permissions import ADMIN_ROLE, ACTIONS, user_perms
 from app.schemas import ApiList, ApiResponse
-from app.security import get_current_user, hash_password
+from app.security import MIN_PASSWORD, easy_password, get_current_user, hash_password
 from app.realtime import realtime
 from app.services.deletions import DeletionRequestOut, to_out as deletion_out
 
 router = APIRouter(prefix="/admin", tags=["administración"], dependencies=[Depends(get_current_user)])
 
+EASY = "Esa contraseña es muy fácil de adivinar: usa otra que no sea común ni el usuario, DNI o celular."
 bad = lambda m: HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, m)  # noqa: E731
 conflict = lambda m: HTTPException(status.HTTP_409_CONFLICT, m)  # noqa: E731
 not_found = lambda m: HTTPException(status.HTTP_404_NOT_FOUND, m)  # noqa: E731
@@ -30,6 +31,18 @@ not_found = lambda m: HTTPException(status.HTTP_404_NOT_FOUND, m)  # noqa: E731
 
 def _admin_role_id(db: Session) -> int | None:
     return db.scalar(select(Profile.id).where(Profile.name == ADMIN_ROLE))
+
+
+def _guard_admin(db: Session, actor: Employee, target_id: int | None = None, granting: bool = False) -> None:
+    """Solo un Administrador puede tocar la cuenta de otro Administrador o dar ese rol. Sin esto, cualquiera con
+    permiso para editar usuarios podría volverse Administrador."""
+    if user_perms(db, actor.id).is_admin:
+        return
+    if granting:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Solo un Administrador puede dar el rol Administrador.")
+    if target_id is not None and db.scalar(select(Access.id).join(Profile, Profile.id == Access.profile_id).where(
+            Access.employee_id == target_id, Profile.name == ADMIN_ROLE).limit(1)):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Solo un Administrador puede cambiar la cuenta de otro Administrador.")
 
 
 def _active_admins(db: Session, exclude_employee: int | None = None) -> int:
@@ -149,11 +162,11 @@ class UserIn(BaseModel):
 
 
 class UserCreate(UserIn):
-    password: str = Field(min_length=6, max_length=64)
+    password: str = Field(min_length=MIN_PASSWORD, max_length=64)
 
 
 class PasswordIn(BaseModel):
-    password: str = Field(min_length=6, max_length=64)
+    password: str = Field(min_length=MIN_PASSWORD, max_length=64)
     temporary: bool = False  # provisional: al entrar con ella, el usuario debe cambiarla
 
 
@@ -249,6 +262,8 @@ def _apply(e: Employee, body: UserIn) -> None:
 @router.post("/users", response_model=ApiResponse[UserDetail], status_code=201)
 def create_user(body: UserCreate, db: Session = Depends(get_db), user: Employee = Depends(get_current_user)):
     _check_unique(db, body, None)
+    if easy_password(body.password, Employee(nickname=body.nickname, idn=body.idn, phone_mobile=body.phone_mobile, email=body.email)):
+        raise bad(EASY)
     e = Employee(passwd=hash_password(body.password), id_lang=1, id_ubigeo=body.ubigeo_id or user.id_ubigeo,
                  add_by=user.fullname[:45], upd_by=user.fullname[:45])
     _apply(e, body)
@@ -263,6 +278,7 @@ def update_user(user_id: int, body: UserIn, db: Session = Depends(get_db), user:
     e = db.get(Employee, user_id)
     if e is None:
         raise not_found("Usuario no encontrado")
+    _guard_admin(db, user, user_id)
     if not body.active and e.active:
         if e.id == user.id:
             raise bad("No puedes desactivar tu propio usuario")
@@ -283,8 +299,11 @@ def set_password(user_id: int, body: PasswordIn, db: Session = Depends(get_db), 
     e = db.get(Employee, user_id)
     if e is None:
         raise not_found("Usuario no encontrado")
-    if body.temporary and e.id == user.id:
+    if e.id == user.id:  # allí se pide la actual
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Tu propia contraseña cámbiala en Mi perfil.")
+    _guard_admin(db, user, user_id)
+    if easy_password(body.password, e):
+        raise bad(EASY)
     e.passwd = hash_password(body.password)
     e.upd_by = user.fullname[:45]
     expires = set_temp_password(db, e.id, user.fullname[:45] if body.temporary else None)
@@ -298,6 +317,7 @@ def set_access(user_id: int, body: list[AccessRow], db: Session = Depends(get_db
     e = db.get(Employee, user_id)
     if e is None:
         raise not_found("Usuario no encontrado")
+    _guard_admin(db, user, user_id)
     seen: set[tuple[int, int]] = set()
     for a in body:
         if (a.store_id, a.profile_id) in seen:
@@ -311,6 +331,8 @@ def set_access(user_id: int, body: list[AccessRow], db: Session = Depends(get_db
         raise bad("Solo un acceso puede ser el predeterminado")
 
     admin_id = _admin_role_id(db)
+    if any(a.profile_id == admin_id for a in body):
+        _guard_admin(db, user, granting=True)
     keeps_admin = any(a.profile_id == admin_id and a.active for a in body)
     if not keeps_admin and e.active and _active_admins(db) and not _active_admins(db, exclude_employee=e.id):
         raise bad("Es el último administrador activo: debe conservar el rol Administrador")

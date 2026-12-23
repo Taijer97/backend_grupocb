@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 
@@ -12,7 +13,8 @@ from app.permissions import enforce_permissions
 from app.realtime import invalidation_for, realtime
 from app.store_scope import forget_scopes
 from app.security import forget_auth
-from app.routers import credit_eval, expenses, icm, importing, live, menu_config, occasions, ploans, trace
+from app import audit
+from app.routers import credit_eval, dev, expenses, icm, importing, live, menu_config, occasions, petty_cash, ploans, trace
 from app.routers import admin, analytics, auth, buys, categories, collections, deductions, lookups, locations_admin, monitoring, people, manufacturers, products, stock, suppliers, transfers, credits, contracts
 
 settings = get_settings()
@@ -32,9 +34,25 @@ async def lifespan(_: FastAPI):
         Base.metadata.create_all(engine)
         _add_missing_sqlite_columns()
         expenses.ensure_default_categories()
+        _ensure_dev_screens()
     await realtime.start()
     yield
     await realtime.stop()
+    await asyncio.to_thread(audit.flush)
+
+
+def _ensure_dev_screens() -> None:
+    """Demo SQLite creada antes del módulo Desarrollador: agrega sus pantallas (con MySQL, sql/2026-12-23_auditoria.sql)."""
+    from app.database import SessionLocal
+    from app.models import UserInterface
+
+    with SessionLocal() as db:
+        if db.get(UserInterface, 1) and not db.get(UserInterface, 62):
+            db.add(UserInterface(id=62, parent_id=1, name="Desarrollador", position=11))
+            db.flush()
+            db.add_all([UserInterface(id=63, parent_id=62, name="Estado de apartados", position=0),
+                        UserInterface(id=64, parent_id=62, name="Auditoría", position=1)])
+            db.commit()
 
 
 def _add_missing_sqlite_columns() -> None:
@@ -49,15 +67,22 @@ def _add_missing_sqlite_columns() -> None:
             have = {c["name"] for c in insp.get_columns(table.name)}
             for col in table.columns:
                 if col.name not in have:
-                    conn.execute(text(f'ALTER TABLE "{table.name}" ADD COLUMN "{col.name}" {col.type.compile(engine.dialect)}'))
+                    default = f" DEFAULT '{col.server_default.arg}'" if col.server_default is not None else ""
+                    conn.execute(text(f'ALTER TABLE "{table.name}" ADD COLUMN "{col.name}" {col.type.compile(engine.dialect)}{default}'))
                     logging.getLogger("gnsis").info("SQLite: columna agregada %s.%s", table.name, col.name)
 
+
+if len(settings.jwt_secret) < 32:  # con una clave corta o de ejemplo cualquiera podría fabricar sesiones
+    raise RuntimeError("Configura JWT_SECRET en backend/.env con al menos 32 caracteres al azar "
+                       "(por ejemplo: python -c \"import secrets; print(secrets.token_hex(32))\").")
+_docs = settings.app_env == "development"  # la lista técnica de la API no se publica
 
 app = FastAPI(
     title=f"{settings.app_name} API",
     version="0.1.0",
-    docs_url="/api/docs",
-    openapi_url="/api/openapi.json",
+    docs_url="/api/docs" if _docs else None,
+    redoc_url=None,
+    openapi_url="/api/openapi.json" if _docs else None,
     lifespan=lifespan,
 )
 
@@ -105,6 +130,9 @@ async def publish_changes(request: Request, call_next):
     return response
 
 
+app.middleware("http")(audit.middleware)
+
+
 @app.exception_handler(HTTPException)
 async def http_error(_: Request, exc: HTTPException):
     return JSONResponse({"success": False, "message": exc.detail}, status_code=exc.status_code, headers=exc.headers)
@@ -132,9 +160,11 @@ app.include_router(live.router, prefix="/api")
 app.include_router(trace.router, prefix="/api", dependencies=[Depends(enforce_permissions)])
 app.include_router(importing.router, prefix="/api", dependencies=[Depends(enforce_permissions)])
 app.include_router(menu_config.router, prefix="/api", dependencies=[Depends(enforce_permissions)])
+app.include_router(dev.router, prefix="/api", dependencies=[Depends(enforce_permissions)])
 app.include_router(occasions.router, prefix="/api", dependencies=[Depends(enforce_permissions)])
 app.include_router(icm.router, prefix="/api", dependencies=[Depends(enforce_permissions)])
 app.include_router(expenses.router, prefix="/api", dependencies=[Depends(enforce_permissions)])
+app.include_router(petty_cash.router, prefix="/api", dependencies=[Depends(enforce_permissions)])
 app.include_router(credit_eval.router, prefix="/api", dependencies=[Depends(enforce_permissions)])
 app.include_router(collections.loan_router, prefix="/api", dependencies=[Depends(enforce_permissions)])  # antes que /ploans/{id}
 app.include_router(ploans.router, prefix="/api", dependencies=[Depends(enforce_permissions)])

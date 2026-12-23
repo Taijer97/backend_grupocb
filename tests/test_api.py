@@ -81,6 +81,6 @@ def test_legacy_md5_hash():
 
     from app.security import hash_password, verify_password
 
-    assert hash_password("clave") == hashlib.md5(b"sal-de-pruebaclave").hexdigest()
+    assert hash_password("clave").startswith("scrypt$") and hash_password("clave") != hash_password("clave")  # sal propia
     assert verify_password("clave", hashlib.md5(b"sal-de-pruebaclave").hexdigest().upper())
     assert not verify_password("otra", hash_password("clave"))

@@ -123,12 +123,30 @@ class Realtime:
 
     async def _deliver(self, event: dict) -> None:
         data = json.dumps(event)
+        if event.get("type") == "invalidate" and "perms" in event.get("keys", ()):
+            await asyncio.to_thread(self._reload_perms)
         for ws, client in list(self.sockets.items()):
             if client.wants(event):
                 try:
                     await ws.send_text(data)
                 except Exception:  # noqa: BLE001 — se desconectó: lo limpia su propio bucle
                     pass
+
+    def _reload_perms(self) -> None:
+        """Cambiaron roles o accesos: este proceso olvida lo recordado y las pestañas conectadas toman los nuevos."""
+        from app.database import SessionLocal
+        from app.permissions import user_perms
+        from app.security import forget_auth
+        from app.store_scope import forget_scopes
+
+        forget_auth()
+        forget_scopes()
+        try:
+            with SessionLocal() as db:
+                for client in list(self.sockets.values()):
+                    client.perms = user_perms(db, client.user_id)
+        except Exception as e:  # noqa: BLE001
+            log.warning("No se pudieron releer los permisos (%s)", e)
 
     # ---------- avisos (campanita) ----------
     def notify(self, title: str, body: str = "", *, users: Iterable[int] | None = None,
@@ -322,10 +340,16 @@ INVALIDATION: list[tuple[str, list[str], list[str]]] = [
     ("/api/teachers", ["teachers", "teacher", "customer-search"], []),
     ("/api/workcenters", ["workcenters", "teachers"], []),
     ("/api/expense-categories", ["expense-categories"], []),
-    ("/api/expenses", ["expenses", "expense-report", "expense-periods"], []),
+    ("/api/expenses", ["expenses", "expense-report", "expense-periods", "petty-cash"], []),
+    ("/api/expense-periods", ["expense-periods", "expense-report"], []),
+    ("/api/petty-cash", ["petty-cash", "expenses", "expense-report", "expense-periods"], []),
     ("/api/ploans/collect/import-ugel", [], []),  # solo lee el archivo
     ("/api/ploans", ["ploans"], []),
     ("/api/admin/deletion-requests", ["admin"] + _SALES + ["buys", "buy"], ["analytics"]),
+    ("/api/admin/roles", ["admin", "perms"], []),  # «perms»: el navegador vuelve a leer sus permisos
+    ("/api/admin/users", ["admin", "employees", "perms"], []),
+    ("/api/admin/menu", ["menu-config", "admin-menu", "dev-modules"], []),
+    ("/api/dev/modules", ["menu-config", "admin-menu", "dev-modules"], []),
     ("/api/admin", ["admin", "employees", "agreements"], []),
 ]
 
