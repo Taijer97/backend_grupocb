@@ -275,7 +275,7 @@ def seed_roles(db) -> None:
     for pos, (sid, parent, name) in enumerate(SCREENS):
         db.add(UserInterface(id=sid, parent_id=parent, name=name, position=pos))
     db.flush()
-    db.add_all([Profile(id=1, name="Administrador"), Profile(id=5, name="Vendedor de campo")])
+    db.add_all([Profile(id=1, name="Administrador"), Profile(id=12, name="Desarrollador"), Profile(id=5, name="Vendedor de campo")])
     db.flush()
     # Vendedor: ve créditos y ventas, y registra contratos y ventas
     for ui, add in ((12, False), (14, False), (13, False), (33, True), (31, True), (32, True), (15, False), (16, False)):

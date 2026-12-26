@@ -44,9 +44,15 @@ async def lifespan(_: FastAPI):
 def _ensure_dev_screens() -> None:
     """Demo SQLite creada antes del módulo Desarrollador: agrega sus pantallas (con MySQL, sql/2026-12-23_auditoria.sql)."""
     from app.database import SessionLocal
-    from app.models import UserInterface
+    from sqlalchemy import select
+
+    from app.models import Profile, UserInterface
+    from app.permissions import DEV_ROLE
 
     with SessionLocal() as db:
+        if db.get(UserInterface, 1) and not db.scalar(select(Profile.id).where(Profile.name == DEV_ROLE)):
+            db.add(Profile(name=DEV_ROLE))
+            db.commit()
         if db.get(UserInterface, 1) and not db.get(UserInterface, 62):
             db.add(UserInterface(id=62, parent_id=1, name="Desarrollador", position=11))
             db.flush()

@@ -15,7 +15,7 @@ from app.database import get_db, parallel
 from app.models import (
     Access, Agreement, Buy, Credit, CreditAudit, DeletionRequest, Employee, Permission, Profile, Sale, Store, Supplier, UserInterface,
 )
-from app.permissions import ADMIN_ROLE, ACTIONS, user_perms
+from app.permissions import ACTIONS, ADMIN_ROLE, DEV_ROLE, DEV_SCREENS, FULL_ROLES, UserPerms, user_perms
 from app.schemas import ApiList, ApiResponse
 from app.security import MIN_PASSWORD, easy_password, get_current_user, hash_password
 from app.realtime import realtime
@@ -29,27 +29,46 @@ conflict = lambda m: HTTPException(status.HTTP_409_CONFLICT, m)  # noqa: E731
 not_found = lambda m: HTTPException(status.HTTP_404_NOT_FOUND, m)  # noqa: E731
 
 
-def _admin_role_id(db: Session) -> int | None:
-    return db.scalar(select(Profile.id).where(Profile.name == ADMIN_ROLE))
+def _full_role_ids(db: Session) -> dict[int, str]:
+    return {i: n for i, n in db.execute(select(Profile.id, Profile.name).where(Profile.name.in_(FULL_ROLES)))}
 
 
-def _guard_admin(db: Session, actor: Employee, target_id: int | None = None, granting: bool = False) -> None:
-    """Solo un Administrador puede tocar la cuenta de otro Administrador o dar ese rol. Sin esto, cualquiera con
-    permiso para editar usuarios podría volverse Administrador."""
-    if user_perms(db, actor.id).is_admin:
+def _can_manage_devs(db: Session, p: UserPerms) -> bool:
+    """El rol Desarrollador lo maneja otro Desarrollador; mientras no haya ninguno activo, un Administrador nombra al primero."""
+    return p.is_dev or (p.is_admin and not _active_with(db, (DEV_ROLE,)))
+
+
+def _guard_admin(db: Session, actor: Employee, target_id: int | None = None, granting: str | None = None) -> None:
+    """Solo un Administrador puede tocar la cuenta de otro Administrador o dar ese rol, y solo un Desarrollador la de
+    otro Desarrollador. Sin esto, cualquiera con permiso para editar usuarios podría tomar esos roles."""
+    p = user_perms(db, actor.id)
+    if p.is_dev:
+        return
+    if (granting == DEV_ROLE or (target_id is not None and _has_role(db, target_id, DEV_ROLE))) and not _can_manage_devs(db, p):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Solo un Desarrollador puede dar el rol Desarrollador." if granting else
+                            "Solo un Desarrollador puede cambiar la cuenta de otro Desarrollador.")
+    if p.is_admin:
         return
     if granting:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Solo un Administrador puede dar el rol Administrador.")
-    if target_id is not None and db.scalar(select(Access.id).join(Profile, Profile.id == Access.profile_id).where(
-            Access.employee_id == target_id, Profile.name == ADMIN_ROLE).limit(1)):
+    if target_id is not None and _has_role(db, target_id, ADMIN_ROLE):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Solo un Administrador puede cambiar la cuenta de otro Administrador.")
 
 
+def _has_role(db: Session, employee_id: int, role: str) -> bool:
+    return db.scalar(select(Access.id).join(Profile, Profile.id == Access.profile_id).where(
+        Access.employee_id == employee_id, Profile.name == role).limit(1)) is not None
+
+
 def _active_admins(db: Session, exclude_employee: int | None = None) -> int:
-    """Usuarios activos con el rol Administrador (para no dejar el sistema sin ninguno)."""
+    """Usuarios activos que administran el sistema (para no dejarlo sin ninguno)."""
+    return _active_with(db, FULL_ROLES, exclude_employee)
+
+
+def _active_with(db: Session, roles: tuple[str, ...], exclude_employee: int | None = None) -> int:
     stmt = (select(func.count(func.distinct(Access.employee_id))).join(Employee, Employee.id == Access.employee_id)
             .join(Profile, Profile.id == Access.profile_id)
-            .where(Profile.name == ADMIN_ROLE, Access.active.is_(True), Employee.active.is_(True)))
+            .where(Profile.name.in_(roles), Access.active.is_(True), Employee.active.is_(True)))
     if exclude_employee is not None:
         stmt = stmt.where(Access.employee_id != exclude_employee)
     return db.scalar(stmt) or 0
@@ -330,15 +349,15 @@ def set_access(user_id: int, body: list[AccessRow], db: Session = Depends(get_db
     if sum(1 for a in body if a.is_default and a.active) > 1:
         raise bad("Solo un acceso puede ser el predeterminado")
 
-    admin_id = _admin_role_id(db)
-    if any(a.profile_id == admin_id for a in body):
-        _guard_admin(db, user, granting=True)
-    keeps_admin = any(a.profile_id == admin_id and a.active for a in body)
+    full = _full_role_ids(db)
+    for role in {full[a.profile_id] for a in body if a.profile_id in full}:
+        _guard_admin(db, user, granting=role)
+    keeps_admin = any(a.profile_id in full and a.active for a in body)
     if not keeps_admin and e.active and _active_admins(db) and not _active_admins(db, exclude_employee=e.id):
-        raise bad("Es el último administrador activo: debe conservar el rol Administrador")
-    if e.id == user.id and not keeps_admin and admin_id and any(
-            a.profile_id == admin_id and a.active for a in _access_rows(db, [e.id]).get(e.id, [])):
-        raise bad("No puedes quitarte a ti mismo el rol Administrador")
+        raise bad("Es el último administrador activo: debe conservar el rol Administrador o Desarrollador")
+    if e.id == user.id and not keeps_admin and any(
+            a.profile_id in full and a.active for a in _access_rows(db, [e.id]).get(e.id, [])):
+        raise bad("No puedes quitarte a ti mismo el rol con el que administras el sistema")
 
     current = {(a.store_id, a.profile_id): a for a in db.scalars(select(Access).where(Access.employee_id == e.id))}
     for key, a in current.items():
@@ -361,7 +380,8 @@ class RoleOut(BaseModel):
     id: int
     name: str
     users: int
-    is_admin: bool
+    is_admin: bool  # rol fijo: Administrador o Desarrollador
+    assignable: bool = True  # quien consulta puede dar este rol y cambiar las cuentas que lo tienen
 
 
 class RoleIn(BaseModel):
@@ -394,12 +414,16 @@ def _roles(db: Session) -> list[RoleOut]:
         .outerjoin(Access, (Access.profile_id == Profile.id) & Access.active.is_(True))
         .group_by(Profile.id, Profile.name).order_by(Profile.name)
     ).all()
-    return [RoleOut(id=i, name=n, users=c, is_admin=n == ADMIN_ROLE) for i, n, c in rows]
+    return [RoleOut(id=i, name=n, users=c, is_admin=n in FULL_ROLES) for i, n, c in rows]
 
 
 @router.get("/roles", response_model=ApiList[RoleOut])
-def list_roles(db: Session = Depends(get_db)):
+def list_roles(db: Session = Depends(get_db), user: Employee = Depends(get_current_user)):
     data = _roles(db)
+    p = user_perms(db, user.id)
+    for r in data:
+        if r.is_admin:
+            r.assignable = _can_manage_devs(db, p) if r.name == DEV_ROLE else p.is_admin
     return ApiList(data=data, total=len(data))
 
 
@@ -432,9 +456,9 @@ def create_role(body: RoleIn, copy_from: int | None = None, db: Session = Depend
 @router.put("/roles/{role_id}", response_model=ApiResponse[RoleOut])
 def rename_role(role_id: int, body: RoleIn, db: Session = Depends(get_db)):
     p = _role(db, role_id)
-    if p.name == ADMIN_ROLE:
-        raise bad("El rol Administrador no se puede renombrar")
-    if body.name == ADMIN_ROLE:
+    if p.name in FULL_ROLES:
+        raise bad(f"El rol {p.name} no se puede renombrar")
+    if body.name.lower() in {r.lower() for r in FULL_ROLES}:
         raise bad("Ese nombre está reservado")
     _name_free(db, body.name, role_id)
     p.name = body.name
@@ -445,8 +469,8 @@ def rename_role(role_id: int, body: RoleIn, db: Session = Depends(get_db)):
 @router.delete("/roles/{role_id}", response_model=ApiResponse[None])
 def delete_role(role_id: int, db: Session = Depends(get_db)):
     p = _role(db, role_id)
-    if p.name == ADMIN_ROLE:
-        raise bad("El rol Administrador no se puede eliminar")
+    if p.name in FULL_ROLES:
+        raise bad(f"El rol {p.name} no se puede eliminar")
     used = db.scalar(select(func.count(Access.id)).where(Access.profile_id == p.id)) or 0
     if used:
         raise conflict(f"El rol «{p.name}» está asignado en {used} acceso(s); quítalo de los usuarios antes de eliminarlo")
@@ -459,7 +483,8 @@ def delete_role(role_id: int, db: Session = Depends(get_db)):
 
 @router.get("/screens", response_model=ApiList[ScreenOut])
 def list_screens(db: Session = Depends(get_db)):
-    rows = db.scalars(select(UserInterface).where(UserInterface.active.is_not(False), UserInterface.parent_id.is_not(None))
+    rows = db.scalars(select(UserInterface).where(UserInterface.active.is_not(False), UserInterface.parent_id.is_not(None),
+                                                   UserInterface.id.not_in(DEV_SCREENS))  # solo del rol Desarrollador
                       .order_by(UserInterface.position, UserInterface.id)).all()
     data = [ScreenOut(id=u.id, parent_id=u.parent_id, name=u.name, position=u.position) for u in rows]
     return ApiList(data=data, total=len(data))
@@ -468,9 +493,10 @@ def list_screens(db: Session = Depends(get_db)):
 @router.get("/roles/{role_id}/permissions", response_model=ApiList[PermRow])
 def role_permissions(role_id: int, db: Session = Depends(get_db)):
     p = _role(db, role_id)
-    if p.name == ADMIN_ROLE:  # siempre todo
+    if p.name in FULL_ROLES:  # fijos
         ids = db.scalars(select(UserInterface.id).where(UserInterface.parent_id.is_not(None))).all()
-        data = [PermRow(ui_id=i, view=True, add=True, edit=True, delete=True) for i in ids]
+        data = [PermRow(ui_id=i, view=True, add=True, edit=True, delete=True) for i in ids
+                if p.name == DEV_ROLE or i not in DEV_SCREENS]
     else:
         merged: dict[int, PermRow] = {}
         for x in db.scalars(select(Permission).where(Permission.profile_id == p.id)):
@@ -484,8 +510,8 @@ def role_permissions(role_id: int, db: Session = Depends(get_db)):
 @router.put("/roles/{role_id}/permissions", response_model=ApiList[PermRow])
 def set_role_permissions(role_id: int, body: list[PermRow], db: Session = Depends(get_db)):
     p = _role(db, role_id)
-    if p.name == ADMIN_ROLE:
-        raise bad("El rol Administrador siempre tiene todos los permisos")
+    if p.name in FULL_ROLES:
+        raise bad(f"Los permisos del rol {p.name} son fijos")
     valid = set(db.scalars(select(UserInterface.id)).all())
     wanted = {r.ui_id: r for r in body}
     if missing := set(wanted) - valid:

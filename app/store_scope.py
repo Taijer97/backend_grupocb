@@ -1,7 +1,7 @@
 """Tienda designada de cada usuario: solo ve artículos (stock), ventas y créditos de esa tienda.
 
 - Puede cambiar entre las tiendas que tiene asignadas en «access»; arranca en la principal (is_default).
-- Los roles Administrador y Adm. General ven todas las tiendas (o eligen una para trabajar).
+- Los roles Desarrollador, Administrador y Adm. General ven todas las tiendas (o eligen una para trabajar).
 - La elección se guarda en el servidor (user_preference «store»), así vale en todas sus pestañas y equipos.
 """
 

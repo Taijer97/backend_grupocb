@@ -6,8 +6,10 @@ from sqlalchemy import select
 
 from app import audit
 from app.database import SessionLocal
-from app.models import AuditLog, Employee
+from app.models import Access, AuditLog, Employee, Profile
+from app.permissions import RULES, UserPerms
 from app.routers.auth import throttle
+from app.security import create_access_token, forget_auth, hash_password
 from tests.test_zz_permissions import _user
 
 
@@ -26,6 +28,36 @@ def _clean():
     throttle._fails.clear()
 
 
+@pytest.fixture
+def admin(client):
+    """El Administrador de siempre."""
+    r = client.post("/api/auth/login", json={"username": "admin", "password": "test-pass"})
+    return {"Authorization": "Bearer " + r.json()["data"]["access_token"]}
+
+
+@pytest.fixture
+def auth(client):
+    """En este archivo, «auth» es alguien con el rol Desarrollador."""
+    with SessionLocal() as db:
+        e = db.scalar(select(Employee).where(Employee.nickname == "soydev"))
+        if e is None:
+            e = Employee(firstname="Dev", lastpatname="Prueba", nickname="soydev", email="dev@test.pe", passwd=hash_password("clave-123"), active=True)
+            db.add(e)
+            db.flush()
+            role = db.scalar(select(Profile.id).where(Profile.name == "Desarrollador"))
+            db.add(Access(employee_id=e.id, store_id=1, profile_id=role, is_default=True, active=True))
+        e.active = True
+        db.commit()
+        db.refresh(e)
+        token = create_access_token(e)
+    forget_auth()
+    yield {"Authorization": f"Bearer {token}"}
+    with SessionLocal() as db:  # las demás pruebas no esperan a otro con todos los permisos
+        db.scalar(select(Employee).where(Employee.nickname == "soydev")).active = False
+        db.commit()
+    forget_auth()
+
+
 def test_modules_state(client, auth):
     before = client.get("/api/dev/modules", headers=auth).json()
     labels = {"/compras": "Mis compras"}
@@ -42,17 +74,71 @@ def test_modules_state(client, auth):
     client.put("/api/admin/menu", headers=auth, json={"hidden": before["hidden"], "labels": {}, "order": []})
 
 
-def test_only_with_permission(client):
-    me, _ = _user(client, {"auditoria": "v"})
-    assert client.get("/api/dev/audit", headers=me).status_code == 200
-    assert client.get("/api/dev/modules", headers=me).status_code == 403
-    me, _ = _user(client, {"estado_apartados": "v"})
-    assert client.get("/api/dev/modules", headers=me).status_code == 200
-    assert client.put("/api/dev/modules", headers=me, json={"dev": {}, "hidden": []}).status_code == 403
-    for p in ("audit", "audit/options", "audit/export.xlsx", "audit/1"):
-        assert client.get(f"/api/dev/{p}", headers=me).status_code == 403
+def test_only_the_developer_role(client, admin):
+    me, role = _user(client, {"auditoria": "vaed", "estado_apartados": "vaed", "permisos": "ve"})  # aunque el rol lo tenga marcado
+    for who in (me, admin):
+        for p in ("modules", "audit", "audit/options", "audit/export.xlsx", "audit/1"):
+            r = client.get(f"/api/dev/{p}", headers=who)
+            assert r.status_code == 403 and "solo para el rol Desarrollador" in r.json()["message"], p
+        assert client.put("/api/dev/modules", headers=who, json={"dev": {}, "hidden": []}).status_code == 403
+        assert not {62, 63, 64} & {s["id"] for s in client.get("/api/admin/screens", headers=who).json()["data"]}
     denied = _last(kind="denied")
-    assert denied.user_name and denied.path == "/api/dev/audit/1" and denied.changes is None
+    assert denied.user_name and denied.path == "/api/dev/modules" and denied.changes is None
+
+
+def test_developer_equals_admin_plus_its_module(client, auth, admin):
+    perms = {k: client.get("/api/auth/me", headers=h).json()["data"]["permissions"] for k, h in (("dev", auth), ("admin", admin))}
+    assert perms["dev"]["is_admin"] and perms["dev"]["is_dev"] and perms["admin"]["is_admin"] and not perms["admin"]["is_dev"]
+    dev, adm = UserPerms(is_admin=True, is_dev=True), UserPerms(is_admin=True)
+    for (method, path), (screens, action) in RULES.items():
+        assert dev.allows(screens, action)
+        assert adm.allows(screens, action) is not path.startswith("/api/dev/"), path
+    assert client.get("/api/auth/store", headers=auth).json()["data"]["can_all"] is True
+
+
+def test_role_is_fixed_and_given_by_developers(client, auth, admin):
+    roles = {r["name"]: r for r in client.get("/api/admin/roles", headers=admin).json()["data"]}
+    dev_role = roles["Desarrollador"]
+    assert dev_role["is_admin"] and not dev_role["assignable"] and roles["Administrador"]["assignable"]
+    rid = dev_role["id"]
+    assert client.put(f"/api/admin/roles/{rid}", headers=auth, json={"name": "Otro"}).status_code == 422
+    assert client.delete(f"/api/admin/roles/{rid}", headers=auth).status_code == 422
+    assert client.put(f"/api/admin/roles/{rid}/permissions", headers=auth, json=[]).status_code == 422
+    _, custom = _user(client, {})
+    assert client.put(f"/api/admin/roles/{custom}", headers=auth, json={"name": "desarrollador"}).status_code == 422
+    with SessionLocal() as db:
+        target = db.scalar(select(Employee.id).where(Employee.nickname == "rolprueba"))
+        dev_id = db.scalar(select(Employee.id).where(Employee.nickname == "soydev"))
+    old = [{"store_id": 1, "profile_id": custom, "is_default": True, "active": True}]
+    new = [{**old[0], "profile_id": rid}]
+    # habiendo un Desarrollador, un Administrador no puede dar el rol ni tomar su cuenta
+    assert client.put(f"/api/admin/users/{target}/access", headers=admin, json=new).status_code == 403
+    assert client.put(f"/api/admin/users/{dev_id}/access", headers=admin, json=old).status_code == 403
+    assert client.put(f"/api/admin/users/{dev_id}/password", headers=admin, json={"password": "otra-larga-55"}).status_code == 403
+    assert client.put(f"/api/admin/users/{target}/access", headers=auth, json=new).status_code == 200
+    assert client.put(f"/api/admin/users/{target}/access", headers=auth, json=old).status_code == 200
+
+
+def test_admin_names_the_first_developer(client, auth, admin):
+    with SessionLocal() as db:
+        db.scalar(select(Employee).where(Employee.nickname == "soydev")).active = False
+        db.commit()
+        target = db.scalar(select(Employee.id).where(Employee.nickname == "rolprueba"))
+    forget_auth()
+    me, custom = _user(client, {"usuarios": "ve"})
+    roles = {r["name"]: r for r in client.get("/api/admin/roles", headers=admin).json()["data"]}
+    assert roles["Desarrollador"]["assignable"]
+    row = {"store_id": 1, "profile_id": roles["Desarrollador"]["id"], "is_default": True, "active": True}
+    assert client.put(f"/api/admin/users/{target}/access", headers=me, json=[row]).status_code == 403  # solo un Administrador
+    with SessionLocal() as db:
+        mine = db.scalar(select(Employee.id).where(Employee.nickname == "admin"))
+        before = [{"store_id": a.store_id, "profile_id": a.profile_id, "is_default": bool(a.is_default), "active": bool(a.active)}
+                  for a in db.scalars(select(Access).where(Access.employee_id == mine))]
+    # puede pasarse él mismo de Administrador a Desarrollador, y volver
+    assert client.put(f"/api/admin/users/{mine}/access", headers=admin, json=[row]).status_code == 200
+    assert client.get("/api/dev/audit", headers=admin).status_code == 200
+    assert client.put(f"/api/admin/users/{mine}/access", headers=admin, json=before).status_code == 200
+    assert client.get("/api/dev/audit", headers=admin).status_code == 403
 
 
 def test_changes_before_and_after(client, auth):

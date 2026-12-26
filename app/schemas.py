@@ -32,6 +32,7 @@ class LoginIn(BaseModel):
 
 class UserPermsOut(BaseModel):
     is_admin: bool = False
+    is_dev: bool = False
     roles: list[str] = []
     screens: dict[int, list[str]] = {}  # pantalla (userinterface) → acciones: view, add, edit, delete
 

@@ -19,7 +19,7 @@ def test_summary_and_roles(client, auth):
     s = client.get("/api/admin/summary", headers=auth).json()["data"]
     assert s["users_active"] >= 1 and {r["name"] for r in s["roles"]} >= {"Administrador", "Vendedor de campo"}
     roles = client.get("/api/admin/roles", headers=auth).json()["data"]
-    assert [r["name"] for r in roles if r["is_admin"]] == ["Administrador"]
+    assert [r["name"] for r in roles if r["is_admin"]] == ["Administrador", "Desarrollador"]
 
 
 def test_vendor_permissions_are_enforced(client, auth):
@@ -31,7 +31,7 @@ def test_vendor_permissions_are_enforced(client, auth):
 
     # Sin rol: inicia sesión pero no puede registrar contratos
     vh, vu = _login(client, "lramos", "clave-vendedor")
-    assert vu["permissions"] == {"is_admin": False, "roles": [], "screens": {}}
+    assert vu["permissions"] == {"is_admin": False, "is_dev": False, "roles": [], "screens": {}}
     r = client.post("/api/contracts", headers=vh, json={})
     assert r.status_code == 403 and "Reg. Contrato" in r.json()["message"]
 

@@ -131,7 +131,7 @@ def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
 def _user_out(db: Session, user: Employee, must_change: bool = False) -> UserOut:
     p = user_perms(db, user.id)
     out = UserOut.model_validate(user)
-    out.permissions = UserPermsOut(is_admin=p.is_admin, roles=p.roles,
+    out.permissions = UserPermsOut(is_admin=p.is_admin, is_dev=p.is_dev, roles=p.roles,
                                    screens={k: sorted(v) for k, v in p.screens.items() if v})
     out.must_change_password = must_change
     return out

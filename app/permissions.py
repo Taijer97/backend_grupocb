@@ -1,7 +1,8 @@
 """Roles y permisos del sistema anterior aplicados a la API.
 
 - Un usuario tiene accesos (tienda + rol); sus permisos son la unión de los de sus roles activos.
-- El rol «Administrador» puede todo, siempre (así nadie deja al sistema sin administrador).
+- El rol «Desarrollador» puede todo, siempre. El rol «Administrador», todo menos el apartado Desarrollador.
+- El apartado Desarrollador es solo de ese rol: no se puede dar a otros desde Permisos.
 - Cada pantalla es una fila de `userinterface`; las acciones son ver / agregar / editar / eliminar.
 - Las escrituras de cada módulo y toda la sección de Administración exigen el permiso de su pantalla.
 - Las consultas exigen «ver» en alguna de las pantallas que usan esos datos (READS). Solo quedan abiertas las listas
@@ -20,6 +21,8 @@ from app.models import Access, Permission, Profile, UserInterface
 from app.security import bearer, get_current_user
 
 ADMIN_ROLE = "Administrador"
+DEV_ROLE = "Desarrollador"
+FULL_ROLES = (ADMIN_ROLE, DEV_ROLE)
 ACTIONS = ("view", "add", "edit", "delete")
 ACTION_LABEL = {"view": "ver", "add": "agregar", "edit": "editar", "delete": "eliminar"}
 
@@ -36,17 +39,23 @@ UI = {
     "stock_almacenes": 35, "stock_tiendas": 36, "monitoreo": 38,
     "prestamos": 48, "prestamos_pagos": 49, "prestamos_cobro": 49, "prestamos_deuda": 52, "prestamos_aplazamiento": 53,
 }
+DEV_SCREENS = (62, UI["estado_apartados"], UI["auditoria"])  # 62: el módulo
 ADMIN_SCREENS = (UI["usuarios"], UI["roles"], UI["permisos"], UI["convenios"], UI["registros_eliminados"])
 
 
 @dataclass
 class UserPerms:
-    is_admin: bool = False
+    is_admin: bool = False  # Administrador o Desarrollador
+    is_dev: bool = False
     roles: list[str] = field(default_factory=list)
     screens: dict[int, set[str]] = field(default_factory=dict)  # pantalla → acciones permitidas
 
     def allows(self, screens: tuple[int, ...], action: str) -> bool:
-        return self.is_admin or any(action in self.screens.get(s, ()) for s in screens)
+        if self.is_dev:
+            return True
+        if self.is_admin:
+            return not screens or any(s not in DEV_SCREENS for s in screens)
+        return any(action in self.screens.get(s, ()) for s in screens)
 
 
 _perms: dict[int, tuple[float, UserPerms]] = {}
@@ -75,10 +84,12 @@ def _load_perms(db: Session, employee_id: int) -> UserPerms:
         .where(Access.employee_id == employee_id, Access.active.is_(True)).distinct()
     ).all()
     perms = UserPerms(roles=sorted({name for _, name in roles}))
-    perms.is_admin = ADMIN_ROLE in perms.roles
+    perms.is_dev = DEV_ROLE in perms.roles
+    perms.is_admin = perms.is_dev or ADMIN_ROLE in perms.roles
     ids = [rid for rid, _ in roles]
     if ids and not perms.is_admin:
-        for p in db.scalars(select(Permission).where(Permission.profile_id.in_(ids))):
+        for p in db.scalars(select(Permission).where(Permission.profile_id.in_(ids),
+                                                       Permission.ui_id.not_in(DEV_SCREENS))):
             acts = perms.screens.setdefault(p.ui_id, set())
             acts.update(a for a in ACTIONS if getattr(p, a))
     return perms
@@ -284,5 +295,7 @@ def enforce_permissions(
     user = get_current_user(request, creds, db)
     if not user_perms(db, user.id).allows(screens, action):
         name = db.scalar(select(UserInterface.name).where(UserInterface.id == screens[0])) or "esta pantalla"
+        if screens[0] in DEV_SCREENS:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, f"«{name}» es solo para el rol {DEV_ROLE}.")
         raise HTTPException(status.HTTP_403_FORBIDDEN,
                             f"Tu rol no tiene permiso para {ACTION_LABEL[action]} en «{name}». Pide a un administrador que te lo dé.")

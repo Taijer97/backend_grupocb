@@ -23,7 +23,8 @@ CREATE TABLE IF NOT EXISTS `audit_log` (
   KEY `ix_audit_module` (`module`, `at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
--- Pantallas para poder dar permiso a otros roles (el Administrador ya las ve). visible = 0: no salen en el sistema anterior.
+-- Rol y pantallas del apartado (solo las ve el rol Desarrollador). visible = 0: no salen en el sistema anterior.
+INSERT INTO profile (name) SELECT 'Desarrollador' WHERE NOT EXISTS (SELECT 1 FROM profile WHERE name = 'Desarrollador');
 INSERT INTO userinterface (id_userinterface, id_parent, viewpath, name, position, visible)
 SELECT 62, 1, '', 'Desarrollador', 11, 0 WHERE NOT EXISTS (SELECT 1 FROM userinterface WHERE id_userinterface = 62);
 INSERT INTO userinterface (id_userinterface, id_parent, viewpath, name, position, visible)
