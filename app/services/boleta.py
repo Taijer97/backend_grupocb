@@ -7,7 +7,7 @@ Reglas tomadas de la app de asesores (proyecto_analisis_cb, BoletaPriorityEvalua
   2. A eso se le restan los descuentos de ley que figuran ANTES del descuento de la cooperativa.
   3. Capacidad = 50 % de lo que queda.
   4. A la capacidad se le restan los demás descuentos que figuran ANTES del de la cooperativa (tienen prioridad).
-     Los que figuran DESPUÉS se ignoran, salvo que se pida restarlos.
+     Los que figuran DESPUÉS también se restan (así viene marcado en la pantalla), salvo que se desmarque.
 * Modo normal: capacidad = 50 % de los ingresos válidos − todos los descuentos salvo el de la cooperativa.
 
 Lo que queda es la cuota máxima que la boleta soporta para la cooperativa («capacidad CB»). Menos el descuento CB
@@ -39,7 +39,7 @@ MONTHS = {"ENERO": 1, "FEBRERO": 2, "MARZO": 3, "ABRIL": 4, "MAYO": 5, "JUNIO": 
 # Campos de la boleta que se conservan (el número de cuenta bancaria no se guarda ni se muestra)
 KEEP = ("region", "ugel", "ruc", "periodo", "titulo", "codigo_boleta", "tipo_planilla", "apellidos", "nombres", "dni",
         "centro_trabajo", "cargo", "tipo_servidor", "entidad_bancaria", "regimen_ley", "situacion", "codigo_planilla",
-        "total_ingresos", "total_descuentos", "neto_pagar", "afecto_cargas_sociales")
+        "total_ingresos", "total_descuentos", "neto_pagar", "afecto_cargas_sociales", "origen")  # origen: «manual» si se escribió a mano
 
 
 def _dec(v) -> Decimal:

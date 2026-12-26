@@ -67,6 +67,9 @@ def test_customer_preview_and_save(client, auth):
     assert client.get("/api/credit-eval/customer", headers=auth, params={"dni": "123"}).status_code == 422
 
     body = {"dni": "44556677", "boleta": BOLETA}
+    default = client.post("/api/credit-eval/preview", headers=auth, json=body).json()["data"]
+    assert default["subtract_ignored"] is True and Decimal(default["capacity"]) == Decimal("895.00")  # resta también los posteriores
+    body["subtract_ignored"] = False
     p = client.post("/api/credit-eval/preview", headers=auth, json=body)
     assert p.status_code == 200, p.text
     res = p.json()["data"]
@@ -145,3 +148,70 @@ def test_api_retries_dropped_connections(monkeypatch):
         raise AssertionError("debió fallar")
     except B.BoletaApiError as e:
         assert "Vuelve a intentar" in str(e)
+
+
+def test_saved_evaluation_does_not_change_when_reopened(client, auth):
+    from app.database import SessionLocal
+    from app.models import CreditEvaluation
+
+    s = client.post("/api/credit-evaluations", headers=auth, json={"dni": "44556677", "boleta": BOLETA})
+    eid = s.json()["data"]["id"]
+    with SessionLocal() as db:  # como si se hubiera guardado cuando su cuota aquí era otra
+        r = db.get(CreditEvaluation, eid)
+        r.system_quota, r.available, r.status = Decimal("900.00"), Decimal("75.00"), "APROBADO"
+        r.add_time = r.add_time.replace(year=2026, month=12, day=5)
+        db.commit()
+    res = client.get(f"/api/credit-evaluations/{eid}", headers=auth).json()["data"]["result"]
+    assert Decimal(res["system_quota"]) == Decimal("900") == Decimal(res["committed"]) and res["committed_source"] == "sistema"
+    assert Decimal(res["available"]) == Decimal("75") and res["status"] == "APROBADO" and res["checks"]["age_months"] == 1
+
+
+def test_cannot_save_with_another_persons_payslip(client, auth):
+    r = client.post("/api/credit-evaluations", headers=auth, json={"dni": "11112222", "boleta": BOLETA})
+    assert r.status_code == 422 and "44556677" in r.json()["message"]
+    # escrita a mano también se guarda, y queda marcada
+    s = client.post("/api/credit-evaluations", headers=auth, json={"dni": "44556677", "boleta": {**BOLETA, "origen": "manual"}})
+    assert s.status_code == 201
+    assert client.get(f"/api/credit-evaluations/{s.json()['data']['id']}", headers=auth).json()["data"]["boleta"]["origen"] == "manual"
+
+
+def test_recent_list_search_and_scope(client, auth):
+    from tests.test_zz_permissions import _user
+
+    client.post("/api/credit-evaluations", headers=auth, json={"dni": "44556677", "boleta": BOLETA})
+    rows = client.get("/api/credit-evaluations", headers=auth, params={"q": "445566"}).json()["data"]
+    assert rows and all(r["dni"] == "44556677" and r["customer_name"] for r in rows)
+    assert client.get("/api/credit-evaluations", headers=auth, params={"q": rows[0]["customer_name"].split()[0].lower()}).json()["data"]
+    assert client.get("/api/credit-evaluations", headers=auth, params={"q": "%"}).json()["total"] == 0
+    seller, _ = _user(client, {"creditos": "v"})
+    assert client.get("/api/credit-evaluations", headers=seller).json()["total"] == 0  # solo las suyas
+    client.post("/api/credit-evaluations", headers=seller, json={"dni": "44556677", "boleta": BOLETA})
+    assert client.get("/api/credit-evaluations", headers=seller).json()["total"] == 1
+
+
+def test_saves_the_proposed_credit(client, auth):
+    cust = client.get("/api/credit-eval/customer", headers=auth, params={"dni": "44556677"}).json()["data"]
+    debt = Decimal(cust["total_debt"])
+
+    def saved(**plan):
+        r = client.post("/api/credit-evaluations", headers=auth, json={"dni": "44556677", "boleta": BOLETA, "plan": plan})
+        assert r.status_code == 201, r.text
+        return client.get(f"/api/credit-evaluations/{r.json()['data']['id']}", headers=auth).json()["data"]
+
+    # Plazo corto: 25% menos en los productos, no en el saldo
+    e = saved(amount=1000, months=6, refinance=True)
+    p = e["plan"]
+    assert "_plan" not in e["boleta"]
+    assert (Decimal(p["net"]), Decimal(p["discount"])) == (750, 250) and Decimal(p["carried"]) == debt
+    assert Decimal(p["total"]) == debt + 750 == sum(Decimal(c["debt"]) for c in p["credits"]) + 750
+    assert 0 <= Decimal(p["quota"]) * 6 - Decimal(p["total"]) < Decimal("0.06")
+    assert p["refinance"] is (debt > 0)
+    assert Decimal(p["limit"]) == max(Decimal(e["capacity"] if debt > 0 else e["available"]), 0)
+    assert p["fits"] is (Decimal(p["quota"]) <= Decimal(p["limit"]))
+
+    p = saved(amount=1000, months=7)["plan"]  # sin rebaja ni refinanciación: el límite es lo disponible
+    assert Decimal(p["net"]) == 1000 and Decimal(p["quota"]) == Decimal("142.86") and p["credits"] == [] and p["refinance"] is False
+    assert saved(amount=1_000_000, months=12)["plan"]["fits"] is False
+    assert saved(amount=0, months=12)["plan"] is None
+    for bad in ({"amount": 100, "months": 0}, {"amount": 100, "months": 121}, {"amount": -1, "months": 12}):
+        assert client.post("/api/credit-evaluations", headers=auth, json={"dni": "44556677", "boleta": BOLETA, "plan": bad}).status_code == 422

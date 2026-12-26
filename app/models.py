@@ -1084,7 +1084,7 @@ class CreditEvaluation(Base):
     customer_name: Mapped[str] = mapped_column(String(128), default="")
     period: Mapped[str] = mapped_column(String(32), default="")
     ugel: Mapped[str] = mapped_column(String(128), default="")
-    boleta_json: Mapped[str] = mapped_column(Text)  # datos de la boleta, sin el número de cuenta
+    boleta_json: Mapped[str] = mapped_column(Text)  # datos de la boleta, sin el número de cuenta; «_plan»: crédito propuesto
     priority_mode: Mapped[bool] = mapped_column(Boolean, default=True)
     subtract_ignored: Mapped[bool] = mapped_column(Boolean, default=False)
     capacity: Mapped[Decimal] = mapped_column(Numeric(10, 2))  # cuota CB máxima que soporta la boleta
