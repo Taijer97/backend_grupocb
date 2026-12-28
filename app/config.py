@@ -37,6 +37,9 @@ class Settings(BaseSettings):
     boleta_api_url: str = "https://read-boletas.jamuywasi.com/api/boleta"
     boleta_api_token: str = ""
 
+    # Emisión electrónica: carpeta con el certificado y el usuario SOL de cada empresa (ver services/edocs.py)
+    sunat_dir: str = "sunat"
+
     # Protección contra fuerza bruta: intentos fallidos permitidos por usuario antes de bloquear
     login_max_attempts: int = 5
     # … y por conexión (IP). Es más alto porque toda una sede sale a internet con la misma: frena a quien prueba

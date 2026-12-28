@@ -33,7 +33,7 @@ KINDS = {"login": "Ingreso", "login_failed": "Ingreso fallido", "add": "Creació
 
 # Prefijo de la ruta → apartado (gana el primero)
 MODULES = [
-    ("/api/auth", "Sesión y perfil"), ("/api/contracts", "Contratos"), ("/api/sales", "Ventas"), ("/api/credit-eval", "Evaluación crediticia"),
+    ("/api/auth", "Sesión y perfil"), ("/api/contracts", "Contratos"), ("/api/sales", "Ventas"), ("/api/edocs", "Emisión electrónica"), ("/api/credit-eval", "Evaluación crediticia"),
     ("/api/credits", "Créditos"), ("/api/collections", "Procesar pagos"), ("/api/deduction-batches", "Planillas"), ("/api/buys", "Compras"),
     ("/api/transfers", "Movimientos de stock"), ("/api/stock", "Stock"), ("/api/products", "Productos"), ("/api/categories", "Categorías"),
     ("/api/manufacturers", "Fabricantes"), ("/api/suppliers", "Proveedores"), ("/api/locations/warehouses", "Almacenes"), ("/api/locations", "Tiendas"),
@@ -51,6 +51,11 @@ OTHER = "Otros"
 TITLES = {
     ("POST", "/api/contracts"): ("add", "Registró un contrato"),
     ("POST", "/api/sales"): ("add", "Registró una venta"),
+    ("POST", "/api/edocs/emit"): ("add", "Emitió un comprobante electrónico"),
+    ("POST", "/api/edocs/{id}/send"): ("edit", "Envió un comprobante a SUNAT"),
+    ("PUT", "/api/edocs/issuers/{id}"): ("edit", "Cambió la configuración de una empresa emisora"),
+    ("POST", "/api/edocs/points"): ("add", "Creó un punto de emisión"),
+    ("PUT", "/api/edocs/points/{id}"): ("edit", "Cambió un punto de emisión"),
     ("POST", "/api/buys"): ("add", "Registró una compra"),
     ("POST", "/api/buys/{id}/reverse"): ("delete", "Pidió anular una compra"),
     ("POST", "/api/credits/{id}/delete"): ("delete", "Pidió eliminar un contrato"),
@@ -87,13 +92,13 @@ TITLES = {
 }
 # Escrituras que no son actividad del negocio: preferencias propias, cálculos y vistas previas
 SKIP = re.compile(r"^/api/(auth/(pins|tour|steps)|notifications)|/(quote|preview|import-ugel|boleta/\w+)$")
-FILES = (".xlsx", ".csv", ".txt", ".pdf")
+FILES = (".xlsx", ".csv", ".txt", ".pdf", ".xml")
 
 
 # ---------------------------------------------------------------- Qué cambió
 _changes: ContextVar[list | None] = ContextVar("audit_changes", default=None)
 SKIP_TABLES = {"audit_log", "stock_audit", "credit_audit", "inv_unit_history"}  # ya son historiales
-SKIP_FIELDS = {"add_time", "upd_time"}
+SKIP_FIELDS = {"add_time", "upd_time", "xml", "cdr", "items_json"}
 SECRET = {"passwd", "deposit_account"}
 MAX_ROWS = 25  # por tabla y pedido; del resto solo se cuenta cuántos son
 MASK = "•••"

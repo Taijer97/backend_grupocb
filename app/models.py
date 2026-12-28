@@ -1280,3 +1280,94 @@ class ExpensePeriod(Base):
     closed_by: Mapped[str | None] = mapped_column(String(128))
     closed_time: Mapped[datetime | None] = mapped_column(DateTime)
     note: Mapped[str | None] = mapped_column(String(500))
+
+
+# ---------- emisión electrónica (sql/2026-12-28_emision_electronica.sql) ----------
+class EDocIssuer(Base):
+    """Empresa emisora. environment: OFF, BETA (pruebas, sin valor legal) o PRODUCCION."""
+
+    __tablename__ = "edoc_issuer"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    ruc: Mapped[str] = mapped_column(String(11), unique=True)
+    name: Mapped[str] = mapped_column(String(255))
+    trade_name: Mapped[str | None] = mapped_column(String(255))
+    address: Mapped[str | None] = mapped_column(String(255))
+    environment: Mapped[str] = mapped_column(String(16), default="OFF")
+    upd_by: Mapped[str | None] = mapped_column(String(128))
+    upd_time: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class EDocPoint(Base):
+    """Punto de emisión: con qué empresa, establecimiento, series e IGV emite una tienda."""
+
+    __tablename__ = "edoc_point"
+    __table_args__ = (UniqueConstraint("id_issuer", "ticket_series", name="uq_edoc_point_ticket"),
+                      UniqueConstraint("id_issuer", "invoice_series", name="uq_edoc_point_invoice"))
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    issuer_id: Mapped[int] = mapped_column("id_issuer", ForeignKey("edoc_issuer.id"))
+    store_id: Mapped[int] = mapped_column("id_store", Integer, index=True)
+    establishment_code: Mapped[str] = mapped_column(String(4), default="0000")
+    address: Mapped[str] = mapped_column(String(255))
+    ubigeo: Mapped[str | None] = mapped_column(String(6))
+    igv_mode: Mapped[str] = mapped_column(String(16))  # GRAVADO | EXONERADO
+    ticket_series: Mapped[str] = mapped_column(String(4))
+    ticket_start: Mapped[int] = mapped_column(Integer, default=1)
+    invoice_series: Mapped[str] = mapped_column(String(4))
+    invoice_start: Mapped[int] = mapped_column(Integer, default=1)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    upd_by: Mapped[str | None] = mapped_column(String(128))
+    upd_time: Mapped[datetime | None] = mapped_column(DateTime)
+
+    issuer: Mapped[EDocIssuer] = relationship()
+
+
+class EDoc(Base):
+    """Comprobante electrónico.
+
+    PENDIENTE: firmado, SUNAT aún no responde (se reintenta solo). ENVIANDO: envío en curso.
+    ACEPTADO / OBSERVADO (aceptado con observaciones): válido. RECHAZADO: el número queda usado y se emite otro.
+    ERROR: SUNAT no lo recibió; se corrige y se reenvía con el mismo número.
+    """
+
+    __tablename__ = "edoc"
+    __table_args__ = (UniqueConstraint("id_issuer", "environment", "kind", "series", "number", name="uq_edoc_number"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    issuer_id: Mapped[int] = mapped_column("id_issuer", ForeignKey("edoc_issuer.id"))
+    point_id: Mapped[int] = mapped_column("id_point", ForeignKey("edoc_point.id"))
+    store_id: Mapped[int] = mapped_column("id_store", Integer)
+    sale_id: Mapped[int] = mapped_column("id_sale", ForeignKey("sale.id_sale"), index=True)
+    environment: Mapped[str] = mapped_column(String(16))
+    kind: Mapped[str] = mapped_column(String(2))  # 01 factura, 03 boleta
+    series: Mapped[str] = mapped_column(String(4))
+    number: Mapped[int] = mapped_column(Integer)
+    issued_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    client_doc_type: Mapped[str] = mapped_column(String(1))
+    client_doc: Mapped[str] = mapped_column(String(15))
+    client_name: Mapped[str] = mapped_column(String(255))
+    client_address: Mapped[str | None] = mapped_column(String(255))
+    igv_mode: Mapped[str] = mapped_column(String(16))
+    taxable: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=0)
+    exempt: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=0)
+    igv: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=0)
+    total: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    items_json: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(16))
+    sunat_code: Mapped[str | None] = mapped_column(String(8))
+    sunat_message: Mapped[str | None] = mapped_column(Text)
+    digest: Mapped[str] = mapped_column(String(64))
+    xml: Mapped[str] = mapped_column(Text)
+    cdr: Mapped[str | None] = mapped_column(Text)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime)
+    add_by: Mapped[str | None] = mapped_column(String(128))
+    add_time: Mapped[datetime] = mapped_column(DateTime)
+
+    issuer: Mapped[EDocIssuer] = relationship()
+    point: Mapped[EDocPoint] = relationship()
+
+    @property
+    def label(self) -> str:
+        return f"{self.series}-{self.number:06d}"

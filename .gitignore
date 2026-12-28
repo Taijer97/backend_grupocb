@@ -4,3 +4,7 @@ __pycache__/
 .env
 *.db
 .env.sqlite
+# Certificados digitales y claves SOL
+/sunat/
+*.p12
+*.pfx

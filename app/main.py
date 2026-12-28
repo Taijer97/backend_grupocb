@@ -14,7 +14,7 @@ from app.realtime import invalidation_for, realtime
 from app.store_scope import forget_scopes
 from app.security import forget_auth
 from app import audit
-from app.routers import credit_eval, dev, expenses, icm, importing, live, menu_config, occasions, petty_cash, ploans, trace
+from app.routers import credit_eval, dev, edocs, expenses, icm, importing, live, menu_config, occasions, petty_cash, ploans, trace
 from app.routers import admin, analytics, auth, buys, categories, collections, deductions, lookups, locations_admin, monitoring, people, manufacturers, products, stock, suppliers, transfers, credits, contracts
 
 settings = get_settings()
@@ -36,7 +36,9 @@ async def lifespan(_: FastAPI):
         expenses.ensure_default_categories()
         _ensure_dev_screens()
     await realtime.start()
+    retry = asyncio.create_task(edocs.retry_loop())
     yield
+    retry.cancel()
     await realtime.stop()
     await asyncio.to_thread(audit.flush)
 
@@ -58,6 +60,12 @@ def _ensure_dev_screens() -> None:
             db.flush()
             db.add_all([UserInterface(id=63, parent_id=62, name="Estado de apartados", position=0),
                         UserInterface(id=64, parent_id=62, name="Auditoría", position=1)])
+            db.commit()
+        if db.get(UserInterface, 1) and not db.get(UserInterface, 18):  # demo anterior a la emisión electrónica
+            db.add(UserInterface(id=18, parent_id=1, name="Emisión electrónica", position=9))
+            db.flush()
+            db.add_all([UserInterface(id=i, parent_id=18, name=n, position=p) for p, (i, n) in
+                        enumerate([(19, "Boleta"), (41, "Factura"), (43, "Comprobantes"), (51, "Configuración de emisión")])])
             db.commit()
 
 
@@ -171,6 +179,7 @@ app.include_router(occasions.router, prefix="/api", dependencies=[Depends(enforc
 app.include_router(icm.router, prefix="/api", dependencies=[Depends(enforce_permissions)])
 app.include_router(expenses.router, prefix="/api", dependencies=[Depends(enforce_permissions)])
 app.include_router(petty_cash.router, prefix="/api", dependencies=[Depends(enforce_permissions)])
+app.include_router(edocs.router, prefix="/api", dependencies=[Depends(enforce_permissions)])
 app.include_router(credit_eval.router, prefix="/api", dependencies=[Depends(enforce_permissions)])
 app.include_router(collections.loan_router, prefix="/api", dependencies=[Depends(enforce_permissions)])  # antes que /ploans/{id}
 app.include_router(ploans.router, prefix="/api", dependencies=[Depends(enforce_permissions)])

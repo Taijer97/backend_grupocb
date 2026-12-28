@@ -23,7 +23,7 @@ import json
 from datetime import date, datetime
 from decimal import Decimal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from sqlalchemy import exists, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
@@ -35,6 +35,7 @@ from app.models import (
     InvUnit, InvUnitHistory, OrgLocation, Payment, PaymentMethod, Product, Sale, SaleDetail, Stock, StockMvt, Store, Ubigeo,
     VoucherPack, Workcenter,
 )
+from app.routers import edocs
 from app.routers.credits import get_credit, get_sale, voucher
 from app.schemas import (
     ApiList, ApiResponse, ContractIn, CreditOut, CurrentPacksOut, CustomerOut, NamedOut, RefinanceableOut, SaleIn, SaleOut,
@@ -537,10 +538,11 @@ def current_packs(db: Session = Depends(get_db), _: Employee = Depends(get_curre
 
 # ---------- registro de venta con boleta / factura ----------
 @router.post("/sales", response_model=ApiResponse[SaleOut], status_code=201)
-def create_sale(body: SaleIn, db: Session = Depends(get_db), user: Employee = Depends(get_current_user),
+def create_sale(body: SaleIn, tasks: BackgroundTasks, db: Session = Depends(get_db), user: Employee = Depends(get_current_user),
                 scope: int | None = Depends(store_scope)):
     """Venta al contado, como el sistema anterior: sale tipo T (boleta) o I (factura) con subtotal 0 y
-    total = suma de líneas, salida de stock por línea, equipos vendidos y un pago «SALE» por el total."""
+    total = suma de líneas, salida de stock por línea, equipos vendidos y un pago «SALE» por el total.
+    Con ``point_id`` además emite el comprobante electrónico (ver routers/edocs.py)."""
     bad = lambda m: HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, m)  # noqa: E731
     _own_store(body.store_id, scope)
     kind = "boleta" if body.voucher_type == "T" else "factura"
@@ -571,8 +573,20 @@ def create_sale(body: SaleIn, db: Session = Depends(get_db), user: Employee = De
     elif idn and not (idn.isdigit() and len(idn) == 8):
         raise bad("El DNI debe tener 8 dígitos")
 
-    number = voucher(body.voucher_series, body.voucher_num)
-    if _voucher_taken(db, pack_id, body.voucher_series, body.voucher_num):
+    point = None
+    if body.point_id is not None:
+        edocs._need_tables()
+        point = edocs.get_point(db, body.point_id, store.id)
+        if point.issuer.environment != edocs.PROD:
+            raise bad(f"{point.issuer.name} está en ambiente de pruebas: registra la venta con el número del talonario")
+        if body.date != edocs.svc.now_pe().date():
+            raise bad("El comprobante electrónico se emite con la fecha de hoy")
+        number = ""
+    elif body.voucher_series is None or body.voucher_num is None:
+        raise bad(f"Escribe la serie y el número de la {kind}")
+    else:
+        number = voucher(body.voucher_series, body.voucher_num)
+    if point is None and _voucher_taken(db, pack_id, body.voucher_series, body.voucher_num):
         raise HTTPException(status.HTTP_409_CONFLICT, f"La {kind} {number} ya está registrada")
 
     prods = _check_lines(db, body.lines, location)
@@ -586,8 +600,9 @@ def create_sale(body: SaleIn, db: Session = Depends(get_db), user: Employee = De
     sale = Sale(
         store_id=store.id, recorder_id=user.id, salesman_id=salesman.id if salesman else None,
         paymentmethod_id=method.id, credit_id=None, customer_id=customer.id if customer else None,
-        voucherpack_id=pack_id, voucher_type=body.voucher_type, voucher_series=body.voucher_series,
-        voucher_num=body.voucher_num, date=body.date, cus_name=body.cus_name.strip().upper(), cus_idn=idn,
+        voucherpack_id=pack_id, voucher_type=body.voucher_type,
+        voucher_series=None if point else body.voucher_series, voucher_num=None if point else body.voucher_num,
+        date=body.date, cus_name=body.cus_name.strip().upper(), cus_idn=idn,
         cus_address=(body.cus_address or "").strip().upper() or None,
         subtotal=Decimal("0.00"), total=total, note=body.note, detail_json=_detail_json(rows),
         add_by=by, upd_by=by, deleted=False,
@@ -599,13 +614,23 @@ def create_sale(body: SaleIn, db: Session = Depends(get_db), user: Employee = De
         _write_line(db, sale, r, location, concepts_cat, user)
     db.add(Payment(recorder_id=user.id, paymentmethod_id=method.id, customer_id=sale.customer_id, sale_id=sale.id,
                    date=body.date, amount=total, note="SALE", add_by=by, upd_by=by, deleted=False))
+    doc = None
+    if point:
+        db.flush()
+        lines = db.scalars(select(SaleDetail).where(SaleDetail.sale_id == sale.id).order_by(SaleDetail.id)).all()
+        doc = edocs.issue(db, sale, lines, point, edocs.BOLETA if body.voucher_type == "T" else edocs.FACTURA, user)
+        number = doc.label
     try:
         db.commit()
     except IntegrityError:
         db.rollback()
+        if doc:
+            raise HTTPException(status.HTTP_409_CONFLICT, "Otra persona tomó ese número al mismo tiempo. Vuelve a registrar.") from None
         raise HTTPException(status.HTTP_409_CONFLICT, f"La {kind} {number} ya está registrada") from None
     realtime.notify(f"Venta con {kind} registrada",
                     f"{user.fullname} registró la {kind} {number} de {sale.cus_name or 'CLIENTES VARIOS'} "
                     f"por S/ {total:,.2f} · {store.name}",
                     screens=[UI["ventas"]], exclude=[user.id], link=f"/creditos/ventas?ver={sale.id}", tone="ok")
+    if doc:
+        tasks.add_task(edocs.deliver, doc.id)  # después de responder: la venta no espera a SUNAT
     return get_sale(sale.id, None, db, user)

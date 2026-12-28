@@ -472,9 +472,12 @@ class SaleSummaryOut(BaseModel):
     paid_amount: Decimal = Decimal(0)
     salesman: str | None = None
     add_time: datetime | None = None
+    edoc_id: int | None = None  # comprobante electrónico de la venta
+    edoc_status: str | None = None
 
 
 class SaleOut(SaleSummaryOut):
+    store_id: int
     cus_address: str | None
     note: str | None
     lines: list[CreditLineOut]
@@ -550,8 +553,10 @@ class ContractIn(BaseModel):
 class SaleIn(BaseModel):
     voucher_type: Literal["T", "I"]  # T = boleta, I = factura
     store_id: int
-    voucher_series: int = Field(gt=0, lt=1000)
-    voucher_num: int = Field(gt=0, lt=10_000_000)
+    # Con comprobante electrónico va point_id y el número lo pone el sistema; sin él, el del talonario
+    point_id: int | None = None
+    voucher_series: int | None = Field(None, gt=0, lt=1000)
+    voucher_num: int | None = Field(None, gt=0, lt=10_000_000)
     date: date_
     customer_id: int | None = None
     cus_name: str = Field(min_length=1, max_length=128)

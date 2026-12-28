@@ -81,6 +81,7 @@ Se entra con los usuarios de la tabla `employee` (apodo o correo). El usuario de
 | `BOLETA_API_URL`, `BOLETA_API_TOKEN` | Servicio que lee la boleta MINEDU desde su QR |
 | `DEV_LOGIN_USER`, `DEV_LOGIN_PASSWORD` | Acceso de desarrollo. Solo funciona con `APP_ENV=development` |
 | `SEED_ADMIN_USERNAME`, `SEED_ADMIN_PASSWORD` | Administrador que crea la carga de datos de prueba |
+| `SUNAT_DIR` | Carpeta con los certificados para emitir (ver «Emisión electrónica») |
 
 `.env` y `.env.sqlite` no se suben a Git. Nunca pongas claves reales en `.env.example`.
 
@@ -105,6 +106,7 @@ Saca un respaldo antes y aplica los archivos en este orden:
 | 11 | `2026-12-22_caja_chica.sql` | Caja chica |
 | 12 | `2026-12-22_arqueo_caja.sql` | Arqueo de caja (va **después** de caja chica) |
 | 13 | `2026-12-23_auditoria.sql` | Auditoría y rol Desarrollador |
+| 14 | `2026-12-28_emision_electronica.sql` | Boletas y facturas electrónicas |
 
 Los archivos 9, 10 y 11 se ejecutan una sola vez: si se repiten, dan error porque el índice o la columna ya existe.
 
@@ -173,6 +175,23 @@ tests/             pruebas
 - **Movimientos de stock:** el destino toma el costo del origen. No se anulan: se corrigen con otro movimiento en sentido contrario.
 - **Eliminaciones:** eliminar un contrato o un préstamo, o anular una compra, crea una solicitud. El cambio se aplica cuando se aprueba en «Registros eliminados».
 
+## Emisión electrónica
+
+Las boletas y facturas se firman y se envían directamente a SUNAT. Cada empresa puede estar en uno de tres modos, que se eligen en la pantalla **Configuración de emisión**:
+
+| Modo | Qué hace |
+|---|---|
+| Apagada | No emite. Las ventas siguen con el talonario |
+| Pruebas | Emite comprobantes sin valor legal en el ambiente beta de SUNAT, desde el detalle de una venta. No necesita certificado |
+| Producción | Cada venta emite su comprobante con valor legal al registrarse |
+
+Para producción, copia en la carpeta de `SUNAT_DIR` dos archivos por empresa. No se suben a Git ni se cargan desde la aplicación:
+
+- `<RUC>.p12` (o `.pfx`): certificado digital.
+- `<RUC>.env`: `CERT_PASSWORD`, `SOL_USER` y `SOL_PASSWORD` (usuario secundario SOL).
+
+Los envíos reales que SUNAT no respondió se reintentan solos cada 10 minutos. Usa series distintas a las del sistema anterior.
+
 ## Producción
 
 - Usa `APP_ENV=production`, un `JWT_SECRET` propio y la cuenta limitada de MySQL.
@@ -183,5 +202,6 @@ tests/             pruebas
 
 ## Pendiente
 
-- Envío electrónico de boletas y facturas a SUNAT.
+- Notas de crédito y débito, y comunicación de baja de comprobantes electrónicos.
+- Ventas al crédito en facturas electrónicas (hoy se emiten al contado).
 - El TXT de «Periodos de pago» tiene un formato provisional: falta ajustarlo con un archivo real de la UGEL (`_txt` en `app/routers/deductions.py`).

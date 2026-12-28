@@ -3,14 +3,14 @@ from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import String, func, literal, or_, select
+from sqlalchemy import String, and_, func, literal, or_, select
 from sqlalchemy.orm import Session, aliased, joinedload, selectinload
 
 from app.store_scope import check_store, scoped, store_scope
 from app.database import get_db
 from app.excel import plain
 from app.models import (
-    Agreement, Credit, CreditUnion, Customer, Employee, InvUnit, InvUnitIdentifier, Installment, Payment, PaymentMethod, Sale, SaleDetail,
+    Agreement, Credit, CreditUnion, Customer, EDoc, Employee, InvUnit, InvUnitIdentifier, Installment, Payment, PaymentMethod, Sale, SaleDetail,
     Store, UnitTrackingTemplateLine,
 )
 from app.schemas import (
@@ -544,6 +544,23 @@ class SaleColumnFilters:
     add_to: date | None = Query(None, description="Registrado hasta")
 
 
+NO_NUMBER = voucher(None, None)
+
+
+def tables_ready() -> bool:
+    from app.routers.edocs import tables_ready as ready  # se importa aquí para no cargar ese módulo antes de tiempo
+    return ready()
+
+
+def _edoc_match(term: str):
+    """Ventas cuyo comprobante electrónico es «B001-123», «123»…; None si no parece un número o no hay emisión."""
+    series, _, num = term.strip().upper().rpartition("-")
+    if not (num.isdigit() and len(num) < 9) or not tables_ready():
+        return None
+    cond = [EDoc.environment == "PRODUCCION", EDoc.number == int(num)] + ([EDoc.series == series] if series else [])
+    return Sale.id.in_(select(EDoc.sale_id).where(*cond))
+
+
 def _sale_filters(q, store_id, voucher_type, date_from, date_to, f: SaleColumnFilters):
     stmt = select(Sale).where(Sale.deleted.is_(False))
     if q:
@@ -553,6 +570,8 @@ def _sale_filters(q, store_id, voucher_type, date_from, date_to, f: SaleColumnFi
         if digits.isdigit():
             conds.append(Sale.voucher_num == int(digits))
             conds.append(Sale.id == int(digits))
+        if (match := _edoc_match(q)) is not None:
+            conds.append(match)
         stmt = stmt.where(or_(*conds))
     for col, val in ((Sale.store_id, store_id), (Sale.id, f.id), (Sale.paymentmethod_id, f.paymentmethod_id),
                      (Sale.salesman_id, f.salesman_id), (Sale.credit_id, f.credit_id)):
@@ -568,9 +587,11 @@ def _sale_filters(q, store_id, voucher_type, date_from, date_to, f: SaleColumnFi
         # «001-000120», «120» o «000120»: se compara con el número (y la serie si viene)
         series, _, num = f.number.strip().rpartition("-")
         if num.isdigit():
-            stmt = stmt.where(func.cast(Sale.voucher_num, String).like(f"%{int(num)}%"))
-            if series.isdigit():
-                stmt = stmt.where(Sale.voucher_series == int(series))
+            paper = func.cast(Sale.voucher_num, String).like(f"%{int(num)}%")
+            if series:
+                paper = and_(paper, Sale.voucher_series == int(series)) if series.isdigit() else literal(False)
+            match = _edoc_match(f.number)
+            stmt = stmt.where(paper if match is None else or_(paper, match))
         else:
             stmt = stmt.where(literal(False))
     if f.cus_idn and f.cus_idn.strip():
@@ -645,7 +666,15 @@ def _sale_rows(db: Session, stmt, joined: bool = False) -> dict[int, dict]:
     rows = db.execute(stmt.options(load(Sale.store), load(Sale.paymentmethod)))
     if joined:
         rows = rows.unique()
-    return {s.id: _sale_summary(s, p, e.fullname if e else None) for s, p, e in rows.all()}
+    out = {s.id: _sale_summary(s, p, e.fullname if e else None) for s, p, e in rows.all()}
+    # Sin número de talonario = venta con comprobante electrónico: se muestra el suyo (el último, si uno fue rechazado)
+    electronic = [i for i, r in out.items() if r["number"] == NO_NUMBER and r["voucher_type"] != "C"]
+    if electronic and tables_ready():
+        for d in db.execute(select(EDoc.id, EDoc.sale_id, EDoc.series, EDoc.number, EDoc.status)
+                            .where(EDoc.sale_id.in_(electronic), EDoc.environment == "PRODUCCION").order_by(EDoc.id)):
+            r, label = out[d.sale_id], f"{d.series}-{d.number:06d}"
+            r.update(number=label, voucher=f"{VOUCHER_TYPES[r['voucher_type']]} {label}", edoc_id=d.id, edoc_status=d.status)
+    return out
 
 
 @router.get("/sales", response_model=ApiList[SaleSummaryOut])
@@ -755,4 +784,4 @@ def get_sale(sale_id: int, scope: int | None = Depends(store_scope),
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Venta no encontrada")
     check_store(s.store_id, scope, "venta")
     summary = _sale_rows(db, select(Sale).where(Sale.id == sale_id))[sale_id]
-    return ApiResponse(data=SaleOut(**summary, cus_address=s.cus_address, note=s.note, lines=_lines(db, s)))
+    return ApiResponse(data=SaleOut(**summary, store_id=s.store_id, cus_address=s.cus_address, note=s.note, lines=_lines(db, s)))

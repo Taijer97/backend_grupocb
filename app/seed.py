@@ -258,6 +258,7 @@ SCREENS = [
     (34, 20, "Convenios"), (25, 20, "Tiendas"), (26, 20, "Almacenes"),
     (39, 22, "Generar Planillas"), (24, 22, "Procesar pagos"), (23, 22, "Rep. créditos por cobrar"),
     (35, 28, "Stock > Almacenes"), (36, 28, "Stock > Tiendas"), (38, 28, "Monitoreo"),
+    (18, 1, "Emisión electrónica"), (19, 18, "Boleta"), (41, 18, "Factura"), (43, 18, "Comprobantes"), (51, 18, "Configuración de emisión"),
     (61, 1, "Gastos de oficina"),
     (62, 1, "Desarrollador"), (63, 62, "Estado de apartados"), (64, 62, "Auditoría"),
 ]

@@ -15,7 +15,7 @@ from app.models import (
     Buy, BuyDetail, Employee, InvUnit, InvUnitHistory, InvUnitIdentifier, InvUnitTransfer, OrgLocation, Product, Sale,
     SaleDetail, StockTransference, StockTransferenceDetail, UnitTrackingTemplateLine,
 )
-from app.routers.credits import VOUCHER_TYPES, voucher
+from app.routers.credits import VOUCHER_TYPES, _sale_rows, voucher
 from app.security import get_current_user
 from app.store_scope import store_scope
 
@@ -183,6 +183,8 @@ def unit_trace(unit_id: int, db: Session = Depends(get_db), scope: int | None = 
             continue
         sale, det = s
         doc = f"{VOUCHER_TYPES.get(sale.voucher_type, sale.voucher_type)} {voucher(sale.voucher_series, sale.voucher_num)}"
+        if sale.voucher_num is None and sale.voucher_type != "C":  # venta con comprobante electrónico
+            doc = _sale_rows(db, select(Sale).where(Sale.id == sale.id))[sale.id]["voucher"]
         link = f"/creditos?ver={sale.credit_id}" if sale.credit_id else f"/creditos/ventas?ver={sale.id}"
         events.append(TraceEvent(kind="SALE", at=sale.date, title=f"Vendido a {sale.cus_name}",
                                  detail=f"{doc}" + (f" · DNI/RUC {sale.cus_idn}" if sale.cus_idn else "") + (" · anulada" if sale.deleted else ""),
