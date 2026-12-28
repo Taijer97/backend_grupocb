@@ -1,3 +1,4 @@
+from datetime import date
 from functools import lru_cache
 
 from typing import Literal
@@ -39,6 +40,8 @@ class Settings(BaseSettings):
 
     # Emisión electrónica: carpeta con el certificado y el usuario SOL de cada empresa (ver services/edocs.py)
     sunat_dir: str = "sunat"
+    # Desde qué fecha de contrato se controla lo que falta emitir; vacío = todos (ver services/emission.py)
+    edoc_control_from: date | None = None
 
     # Protección contra fuerza bruta: intentos fallidos permitidos por usuario antes de bloquear
     login_max_attempts: int = 5

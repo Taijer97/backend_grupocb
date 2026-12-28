@@ -1323,6 +1323,17 @@ class EDocPoint(Base):
     issuer: Mapped[EDocIssuer] = relationship()
 
 
+class EDocWarehouse(Base):
+    """A qué empresa pertenece cada almacén: ella emite el comprobante de lo que salió de ahí."""
+
+    __tablename__ = "edoc_warehouse"
+
+    location_id: Mapped[int] = mapped_column("id_location", ForeignKey("org_location.id"), primary_key=True, autoincrement=False)
+    issuer_id: Mapped[int] = mapped_column("id_issuer", ForeignKey("edoc_issuer.id"))
+    upd_by: Mapped[str | None] = mapped_column(String(128))
+    upd_time: Mapped[datetime | None] = mapped_column(DateTime)
+
+
 class EDoc(Base):
     """Comprobante electrónico.
 
@@ -1371,3 +1382,48 @@ class EDoc(Base):
     @property
     def label(self) -> str:
         return f"{self.series}-{self.number:06d}"
+
+
+class EDocExternal(Base):
+    """Comprobante emitido en Unify, importado de su reporte en Excel. Cuenta como emitido en el contrato (ver EDocExternalLine)."""
+
+    __tablename__ = "edoc_external"
+    __table_args__ = (UniqueConstraint("id_issuer", "kind", "series", "number", name="uq_edoc_external_number"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    issuer_id: Mapped[int] = mapped_column("id_issuer", ForeignKey("edoc_issuer.id"))
+    kind: Mapped[str] = mapped_column(String(2))  # 01 factura, 03 boleta, 07 nota de crédito, 08 nota de débito
+    series: Mapped[str] = mapped_column(String(4))
+    number: Mapped[int] = mapped_column(Integer)
+    issue_date: Mapped[date_] = mapped_column(Date, index=True)
+    client_doc_type: Mapped[str] = mapped_column(String(1))
+    client_doc: Mapped[str] = mapped_column(String(15), index=True)
+    client_name: Mapped[str] = mapped_column(String(255))
+    taxable: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=0)
+    exempt: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=0)
+    igv: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=0)
+    total: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    description: Mapped[str | None] = mapped_column(Text)
+    point: Mapped[str | None] = mapped_column(String(64))
+    ref: Mapped[str | None] = mapped_column(String(64))
+    add_by: Mapped[str | None] = mapped_column(String(128))
+    add_time: Mapped[datetime] = mapped_column(DateTime)
+
+    issuer: Mapped[EDocIssuer] = relationship()
+
+    @property
+    def label(self) -> str:
+        return f"{self.series}-{self.number:06d}"
+
+
+class EDocExternalLine(Base):
+    """Producto vendido que ya salió en un comprobante de Unify (lo calcula services/unify_match.py)."""
+
+    __tablename__ = "edoc_external_line"
+
+    external_id: Mapped[int] = mapped_column("id_external", ForeignKey("edoc_external.id"), primary_key=True, autoincrement=False)
+    saledetail_id: Mapped[int] = mapped_column("id_saledetail", Integer, primary_key=True, autoincrement=False, index=True)
+    rule: Mapped[str] = mapped_column(String(1))  # S número de serie, I DNI e importe
+    excluded: Mapped[bool] = mapped_column(Boolean, default=False)  # una persona dijo que no corresponde
+    upd_by: Mapped[str | None] = mapped_column(String(128))
+    upd_time: Mapped[datetime | None] = mapped_column(DateTime)

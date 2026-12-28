@@ -53,11 +53,20 @@ TITLES = {
     ("POST", "/api/sales"): ("add", "Registró una venta"),
     ("POST", "/api/edocs/emit"): ("add", "Emitió un comprobante electrónico"),
     ("POST", "/api/edocs/{id}/send"): ("edit", "Envió un comprobante a SUNAT"),
+    ("DELETE", "/api/edocs/{id}"): ("delete", "Eliminó un comprobante de prueba"),
+    ("POST", "/api/edocs/external/import"): ("add", "Importó comprobantes de Unify"),
+    ("POST", "/api/edocs/external/match"): ("edit", "Cruzó los comprobantes de Unify con las ventas"),
+    ("PUT", "/api/edocs/external/{id}/link"): ("edit", "Corrigió el cruce de un comprobante de Unify"),
+    ("DELETE", "/api/edocs/external/issuer/{id}"): ("delete", "Quitó los comprobantes importados de Unify"),
     ("PUT", "/api/edocs/issuers/{id}"): ("edit", "Cambió la configuración de una empresa emisora"),
+    ("PUT", "/api/edocs/issuers/{id}/logo"): ("edit", "Cambió el logo de una empresa emisora"),
     ("POST", "/api/edocs/points"): ("add", "Creó un punto de emisión"),
     ("PUT", "/api/edocs/points/{id}"): ("edit", "Cambió un punto de emisión"),
+    ("PUT", "/api/edocs/warehouses/{id}"): ("edit", "Cambió la empresa de un almacén"),
     ("POST", "/api/buys"): ("add", "Registró una compra"),
     ("POST", "/api/buys/{id}/reverse"): ("delete", "Pidió anular una compra"),
+    ("PUT", "/api/credits/{id}/note"): ("edit", "Cambió la nota de un crédito"),
+    ("PUT", "/api/credits/{id}/payment-options"): ("edit", "Cambió las opciones de pago de un crédito"),
     ("POST", "/api/credits/{id}/delete"): ("delete", "Pidió eliminar un contrato"),
     ("POST", "/api/ploans/{id}/delete"): ("delete", "Pidió eliminar un préstamo"),
     ("POST", "/api/ploans/{id}/approve"): ("edit", "Aprobó un préstamo"),
@@ -168,6 +177,13 @@ def _collect(session: Session, _ctx) -> None:
                     rows.append({"table": obj.__tablename__, "id": pk[0] if len(pk) == 1 else None, "op": op, "fields": f})
             except Exception:  # noqa: BLE001 — la auditoría nunca debe impedir un registro
                 log.exception("No se pudo leer el cambio de %s", type(obj).__name__)
+
+
+def note(table: str, row_id: int, fields: dict[str, list]) -> None:
+    """Agrega al registro de este pedido un cambio que no se ve en las filas: {campo: [antes, después]}."""
+    rows = _changes.get()
+    if rows is not None and fields:
+        rows.append({"table": table, "id": row_id, "op": "edit", "fields": {k: [_short(a), _short(b)] for k, (a, b) in fields.items()}})
 
 
 def _pack(rows: list[dict]) -> str | None:

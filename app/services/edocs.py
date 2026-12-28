@@ -223,6 +223,43 @@ def certificate_status(ruc: str) -> dict:
     return {"ready": True, "message": message, "expires": c.cert.not_valid_after_utc.astimezone(PERU).date()}
 
 
+# ---------------------------------------------------------------- Logo de la empresa en la impresión
+LOGO_BYTES, LOGO_SIDE = 400_000, 1000
+_PNG = b"\x89PNG\r\n\x1a\n"
+
+
+def _logo_path(ruc: str) -> Path:
+    return secrets_dir() / "logos" / f"{ruc}.png"
+
+
+def logo(ruc: str) -> str | None:
+    """El logo como «data:image/png;base64,…», o None si no hay (o no se puede leer: el comprobante se imprime igual)."""
+    try:
+        return "data:image/png;base64," + base64.b64encode(_logo_path(ruc).read_bytes()).decode()
+    except OSError:
+        return None
+
+
+def save_logo(ruc: str, image: str | None) -> None:
+    """Guarda el logo que preparó la pantalla (siempre PNG y ya reducido); None lo quita."""
+    path = _logo_path(ruc)
+    if image is None:
+        path.unlink(missing_ok=True)
+        return
+    try:
+        data = base64.b64decode(image.removeprefix("data:image/png;base64,"), validate=True)
+    except ValueError:
+        data = b""
+    if not data.startswith(_PNG) or data[12:16] != b"IHDR" or not data.endswith(b"IEND\xaeB`\x82"):
+        raise EDocError("El logo no es una imagen válida. Usa un archivo PNG o JPG.")
+    if len(data) > LOGO_BYTES or not all(0 < int.from_bytes(data[i:i + 4]) <= LOGO_SIDE for i in (16, 20)):
+        raise EDocError("El logo es demasiado grande.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_bytes(data)
+    tmp.replace(path)  # quien imprime en ese momento ve el anterior o el nuevo, nunca uno a medias
+
+
 # ---------------------------------------------------------------- XML UBL 2.1
 NS = {
     None: "urn:oasis:names:specification:ubl:schema:xsd:Invoice-2",

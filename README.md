@@ -107,6 +107,9 @@ Saca un respaldo antes y aplica los archivos en este orden:
 | 12 | `2026-12-22_arqueo_caja.sql` | Arqueo de caja (va **después** de caja chica) |
 | 13 | `2026-12-23_auditoria.sql` | Auditoría y rol Desarrollador |
 | 14 | `2026-12-28_emision_electronica.sql` | Boletas y facturas electrónicas |
+| 15 | `2026-12-28_empresa_por_almacen.sql` | Empresa de cada almacén (va **después** de emisión electrónica) |
+| 16 | `2026-12-28_comprobantes_unify.sql` | Comprobantes importados de Unify, solo de consulta (va **después** de emisión electrónica) |
+| 17 | `2026-12-28_cruce_unify.sql` | Cruce de los comprobantes de Unify con los contratos (va **después** del 16) |
 
 Los archivos 9, 10 y 11 se ejecutan una sola vez: si se repiten, dan error porque el índice o la columna ya existe.
 
@@ -185,10 +188,20 @@ Las boletas y facturas se firman y se envían directamente a SUNAT. Cada empresa
 | Pruebas | Emite comprobantes sin valor legal en el ambiente beta de SUNAT, desde el detalle de una venta. No necesita certificado |
 | Producción | Cada venta emite su comprobante con valor legal al registrarse |
 
+Cada empresa emite solo lo que salió de sus almacenes ([`services/origin.py`](app/services/origin.py)). Una venta con productos de dos empresas da dos comprobantes:
+
+- Equipo con serie: cuenta el último almacén que lo envió a una tienda.
+- Producto sin serie: cuentan los almacenes que abastecieron a esa tienda. Si son de varias empresas, lo elige quien registra.
+- Lo que sale de un almacén sin empresa asignada no se puede emitir.
+
+Control en Créditos ([`services/emission.py`](app/services/emission.py)): cada contrato y cada producto lleva la etiqueta «Sin emitir», «Parcial», «Por confirmar» o «Emitido». Cuentan los comprobantes de producción no rechazados y los importados de Unify cruzados con sus productos. Se controlan todos los contratos; `EDOC_CONTROL_FROM` (opcional) limita el control desde esa fecha. Quedan sin etiqueta los contratos que solo tienen deuda refinanciada.
+
 Para producción, copia en la carpeta de `SUNAT_DIR` dos archivos por empresa. No se suben a Git ni se cargan desde la aplicación:
 
 - `<RUC>.p12` (o `.pfx`): certificado digital.
 - `<RUC>.env`: `CERT_PASSWORD`, `SOL_USER` y `SOL_PASSWORD` (usuario secundario SOL).
+
+El logo de cada empresa se sube desde **Configuración de emisión** y queda en `SUNAT_DIR/logos/<RUC>.png`: inclúyelo en las copias de seguridad.
 
 Los envíos reales que SUNAT no respondió se reintentan solos cada 10 minutos. Usa series distintas a las del sistema anterior.
 

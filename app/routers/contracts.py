@@ -38,7 +38,7 @@ from app.models import (
 from app.routers import edocs
 from app.routers.credits import get_credit, get_sale, voucher
 from app.schemas import (
-    ApiList, ApiResponse, ContractIn, CreditOut, CurrentPacksOut, CustomerOut, NamedOut, RefinanceableOut, SaleIn, SaleOut,
+    ApiList, ApiResponse, ContractIn, CreditNoteIn, CreditOut, CurrentPacksOut, CustomerOut, NamedOut, PaymentOptionsIn, RefinanceableOut, SaleIn, SaleOut,
 )
 from app.security import get_current_user
 from app.services.credits import credit_aggregates, debt_expr, installment_rows
@@ -335,6 +335,56 @@ def _active_credit(db: Session, credit_id: int) -> Credit:
     return credit
 
 
+# ---------- cambios en un crédito registrado ----------
+def _track(db: Session, credit: Credit, user: Employee) -> None:
+    """Deja en credit_audit cómo quedó el crédito, igual que el sistema anterior."""
+    credit.upd_by = user.fullname
+    db.add(CreditAudit(credit_id=credit.id, agreement_id=credit.agreement_id, paymentmethod_id=credit.paymentmethod_id,
+                       customer_id=credit.customer_id, note=credit.note, upd_by=user.fullname))
+    db.commit()
+
+
+@router.put("/credits/{credit_id}/note", response_model=ApiResponse[CreditOut])
+def edit_note(credit_id: int, body: CreditNoteIn, db: Session = Depends(get_db), user: Employee = Depends(get_current_user)):
+    """Cambia la nota del crédito. La venta y el contrato conservan la que tenían al firmarse."""
+    credit = _active_credit(db, credit_id)
+    note = body.note.replace("\r\n", "\n").strip() or None
+    if note != credit.note:
+        credit.note = note
+        if credit.agreement_id:
+            _track(db, credit, user)
+        else:  # crédito antiguo sin convenio: el historial lo exige, así que solo queda en Auditoría
+            credit.upd_by = user.fullname
+            db.commit()
+    return get_credit(credit_id, db, user)
+
+
+@router.put("/credits/{credit_id}/payment-options", response_model=ApiResponse[CreditOut])
+def change_payment_options(credit_id: int, body: PaymentOptionsIn, db: Session = Depends(get_db), user: Employee = Depends(get_current_user)):
+    """Medio de pago, convenio y fecha de inicio alternativa. Como en el sistema anterior: las cuotas abiertas pasan al
+    nuevo medio y convenio, y las cerradas, los pagos, la venta y el contrato conservan los suyos. La fecha alternativa
+    no mueve el cronograma."""
+    bad = lambda m: HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, m)  # noqa: E731
+    credit = _active_credit(db, credit_id)
+    if credit.paid or db.scalar(select(CreditUnion.id).where(CreditUnion.origin_id == credit.id).limit(1)):
+        raise HTTPException(status.HTTP_409_CONFLICT, "Este crédito ya está cancelado o refinanciado: no tiene cuotas por cobrar")
+    if db.get(PaymentMethod, body.paymentmethod_id) is None:
+        raise bad("Medio de pago no válido")
+    agreement = db.get(Agreement, body.agreement_id)
+    if agreement is None or (not agreement.active and agreement.id != credit.agreement_id):
+        raise bad("Convenio no válido")
+    if body.as_date and body.as_date < credit.date:
+        raise bad("La fecha de inicio alternativa no puede ser anterior a la del contrato")
+    new = (body.paymentmethod_id, body.agreement_id, body.as_date or credit.date)
+    if new != (credit.paymentmethod_id, credit.agreement_id, credit.as_date or credit.date):
+        credit.paymentmethod_id, credit.agreement_id, credit.as_date = new
+        for i in db.scalars(select(Installment).where(Installment.credit_id == credit.id, Installment.closed.is_(False)).with_for_update()):
+            if (i.paymentmethod_id, i.agreement_id) != new[:2]:
+                i.paymentmethod_id, i.agreement_id, i.upd_by = new[0], new[1], user.fullname
+        _track(db, credit, user)
+    return get_credit(credit_id, db, user)
+
+
 @router.post("/credits/{credit_id}/delete", response_model=ApiResponse[DeletionRequestOut], status_code=201)
 def request_contract_deletion(credit_id: int, body: ReasonIn, db: Session = Depends(get_db),
                               user: Employee = Depends(get_current_user)):
@@ -542,7 +592,7 @@ def create_sale(body: SaleIn, tasks: BackgroundTasks, db: Session = Depends(get_
                 scope: int | None = Depends(store_scope)):
     """Venta al contado, como el sistema anterior: sale tipo T (boleta) o I (factura) con subtotal 0 y
     total = suma de líneas, salida de stock por línea, equipos vendidos y un pago «SALE» por el total.
-    Con ``point_id`` además emite el comprobante electrónico (ver routers/edocs.py)."""
+    Con ``electronic`` además emite los comprobantes electrónicos, uno por empresa (ver routers/edocs.py)."""
     bad = lambda m: HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, m)  # noqa: E731
     _own_store(body.store_id, scope)
     kind = "boleta" if body.voucher_type == "T" else "factura"
@@ -573,12 +623,8 @@ def create_sale(body: SaleIn, tasks: BackgroundTasks, db: Session = Depends(get_
     elif idn and not (idn.isdigit() and len(idn) == 8):
         raise bad("El DNI debe tener 8 dígitos")
 
-    point = None
-    if body.point_id is not None:
+    if body.electronic:
         edocs._need_tables()
-        point = edocs.get_point(db, body.point_id, store.id)
-        if point.issuer.environment != edocs.PROD:
-            raise bad(f"{point.issuer.name} está en ambiente de pruebas: registra la venta con el número del talonario")
         if body.date != edocs.svc.now_pe().date():
             raise bad("El comprobante electrónico se emite con la fecha de hoy")
         number = ""
@@ -586,7 +632,7 @@ def create_sale(body: SaleIn, tasks: BackgroundTasks, db: Session = Depends(get_
         raise bad(f"Escribe la serie y el número de la {kind}")
     else:
         number = voucher(body.voucher_series, body.voucher_num)
-    if point is None and _voucher_taken(db, pack_id, body.voucher_series, body.voucher_num):
+    if not body.electronic and _voucher_taken(db, pack_id, body.voucher_series, body.voucher_num):
         raise HTTPException(status.HTTP_409_CONFLICT, f"La {kind} {number} ya está registrada")
 
     prods = _check_lines(db, body.lines, location)
@@ -596,12 +642,21 @@ def create_sale(body: SaleIn, tasks: BackgroundTasks, db: Session = Depends(get_
                      "description": (line.description or p.name2 or p.name).strip()[:128],
                      "price": line.price, "total": (line.price * line.quantity).quantize(CENT)})
     total = sum((r["total"] for r in rows), Decimal("0.00"))
+    emit: list[tuple] = []  # (punto, partes) de cada empresa
+    if body.electronic:
+        parts = edocs.origin.split(db, location.id, [edocs.origin.Line(n, r["product"].id, r["quantity"], [u.id for u in r["units"]]) for n, r in enumerate(rows)],
+                                   {n: ln.issuer_id for n, ln in enumerate(body.lines) if ln.issuer_id})
+        groups = edocs.by_issuer(parts, {n: r["description"] for n, r in enumerate(rows)})
+        emit = sorted(((edocs.get_point(db, i, store.id), ps) for i, ps in groups.items()), key=lambda x: x[0].id)
+        for point, _ps in emit:
+            if point.issuer.environment != edocs.PROD:
+                raise bad(f"{point.issuer.name} está en ambiente de pruebas: registra la venta con el número del talonario")
     by = user.fullname
     sale = Sale(
         store_id=store.id, recorder_id=user.id, salesman_id=salesman.id if salesman else None,
         paymentmethod_id=method.id, credit_id=None, customer_id=customer.id if customer else None,
         voucherpack_id=pack_id, voucher_type=body.voucher_type,
-        voucher_series=None if point else body.voucher_series, voucher_num=None if point else body.voucher_num,
+        voucher_series=None if emit else body.voucher_series, voucher_num=None if emit else body.voucher_num,
         date=body.date, cus_name=body.cus_name.strip().upper(), cus_idn=idn,
         cus_address=(body.cus_address or "").strip().upper() or None,
         subtotal=Decimal("0.00"), total=total, note=body.note, detail_json=_detail_json(rows),
@@ -614,23 +669,24 @@ def create_sale(body: SaleIn, tasks: BackgroundTasks, db: Session = Depends(get_
         _write_line(db, sale, r, location, concepts_cat, user)
     db.add(Payment(recorder_id=user.id, paymentmethod_id=method.id, customer_id=sale.customer_id, sale_id=sale.id,
                    date=body.date, amount=total, note="SALE", add_by=by, upd_by=by, deleted=False))
-    doc = None
-    if point:
+    docs = []
+    if emit:
         db.flush()
         lines = db.scalars(select(SaleDetail).where(SaleDetail.sale_id == sale.id).order_by(SaleDetail.id)).all()
-        doc = edocs.issue(db, sale, lines, point, edocs.BOLETA if body.voucher_type == "T" else edocs.FACTURA, user)
-        number = doc.label
+        docs = [edocs.issue(db, sale, [(lines[p.key], p.quantity, p.units) for p in ps], point, edocs.BOLETA if body.voucher_type == "T" else edocs.FACTURA, user)
+                for point, ps in emit]
+        number = " y ".join(d.label for d in docs)
     try:
         db.commit()
     except IntegrityError:
         db.rollback()
-        if doc:
+        if docs:
             raise HTTPException(status.HTTP_409_CONFLICT, "Otra persona tomó ese número al mismo tiempo. Vuelve a registrar.") from None
         raise HTTPException(status.HTTP_409_CONFLICT, f"La {kind} {number} ya está registrada") from None
     realtime.notify(f"Venta con {kind} registrada",
                     f"{user.fullname} registró la {kind} {number} de {sale.cus_name or 'CLIENTES VARIOS'} "
                     f"por S/ {total:,.2f} · {store.name}",
                     screens=[UI["ventas"]], exclude=[user.id], link=f"/creditos/ventas?ver={sale.id}", tone="ok")
-    if doc:
+    for doc in docs:
         tasks.add_task(edocs.deliver, doc.id)  # después de responder: la venta no espera a SUNAT
     return get_sale(sale.id, None, db, user)

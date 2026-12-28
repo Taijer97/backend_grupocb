@@ -14,10 +14,12 @@ from app.models import (
     Store, UnitTrackingTemplateLine,
 )
 from app.schemas import (
-    ApiList, ApiResponse, CreditLineOut, CustomerLoanBrief, CreditOut, CreditSummaryOut, InstallmentOut, NamedOut, PaymentOut, SaleOut,
+    ApiList, ApiResponse, CreditLineOut, CustomerLoanBrief, CreditOut, CreditSummaryOut, EmissionSummary, InstallmentOut, NamedOut, PaymentOut, SaleOut,
     SaleSummaryOut,
 )
 from app.security import get_current_user
+from app.config import get_settings
+from app.services import emission
 from app.services.deletions import pending_out
 from app.services.credits import (
     credit_aggregates, debt_expr, installment_rows, overdue_exists, sort_aggregates, status_of, with_aggregates,
@@ -57,7 +59,7 @@ def stores(all: bool = Query(False, description="Todas las sedes (filtro de Cré
 
 
 # ---------- créditos ----------
-def _summary(c: Credit, paid, debt, overdue, refinanced_into, discounted=0) -> dict:
+def _summary(c: Credit, paid, debt, overdue, refinanced_into, discounted=0, emitted=None) -> dict:
     debt = Decimal(debt).quantize(Decimal("0.01"))
     return {
         "id": c.id, "date": c.date, "contract": voucher(c.voucher_series, c.voucher_num),
@@ -73,7 +75,7 @@ def _summary(c: Credit, paid, debt, overdue, refinanced_into, discounted=0) -> d
         # un crédito refinanciado no está atrasado: su saldo pasó al crédito nuevo
         "overdue_count": 0 if refinanced_into else int(overdue or 0),
         "status": status_of(c.paid, debt, refinanced_into), "paid": bool(c.paid), "salesman": c.salesman,
-        "add_time": c.add_time, "add_by": c.add_by,
+        "add_time": c.add_time, "add_by": c.add_by, "emission": emitted,
     }
 
 
@@ -127,6 +129,7 @@ class ColumnFilters:
     debt_max: Decimal | None = None
     add_from: date | None = Query(None, description="Registrado desde")
     add_to: date | None = Query(None, description="Registrado hasta")
+    emission: str | None = Query(None, pattern=f"^({'|'.join(emission.STATES)})$", description="Estado del comprobante electrónico")
 
 
 def _contains(col, value: str, upper: bool = False):
@@ -170,6 +173,10 @@ def _apply_column_filters(base, f: ColumnFilters, today: date):
         base = base.where(Credit.add_time >= datetime.combine(f.add_from, time.min))
     if f.add_to:
         base = base.where(Credit.add_time < datetime.combine(f.add_to + timedelta(days=1), time.min))
+    if f.emission:
+        base, state, _due, _covered = emission.join_state(base)
+        # Los mismos contratos que cuentan los contadores
+        base = base.where(state == f.emission, emission.controlled()) if state is not None else base.where(literal(False))
     agg = [(k, lo, hi) for k, lo, hi in (("paid", f.paid_amount_min, f.paid_amount_max),
                                          ("disc", f.discounted_amount_min, f.discounted_amount_max),
                                          ("debt", f.debt_min, f.debt_max)) if lo is not None or hi is not None]
@@ -265,6 +272,10 @@ def _ordered_ids(db: Session, base, sort: str | None, today: date, offset: int |
     return [], total, []
 
 
+def _state_col(state):
+    return (literal(None) if state is None else state).label("emission")
+
+
 def _summaries(db: Session, ids: list[int], today: date, loans_for: list[int] | None = None) -> list[dict]:
     """loans_for: socios de la página, ya conocidos → sus préstamos se piden a la vez (otra conexión) que los créditos."""
     if not ids:
@@ -284,7 +295,8 @@ def _summaries(db: Session, ids: list[int], today: date, loans_for: list[int] | 
         pending = pool.submit(fetch)
         pool.shutdown(wait=False)
     stmt, (inst, _p, _r) = with_aggregates(select(Credit).where(Credit.id.in_(ids)), Credit.id, today, ids)
-    stmt = stmt.add_columns(func.coalesce(inst.c.disc, 0).label("discounted"))
+    stmt, state, _due, _covered = emission.join_state(stmt, ids)
+    stmt = stmt.add_columns(func.coalesce(inst.c.disc, 0).label("discounted"), _state_col(state))
     by_id = {r[0].id: _summary(*r) for r in db.execute(stmt.options(*_credit_opts)).unique().all()}
     _add_loans(db, list(by_id.values()), today, pending.result() if pending else None)
     return [by_id[i] for i in ids if i in by_id]
@@ -333,7 +345,7 @@ _EXPORT_COLS = [
     ("CODMOD", "cus_codmod", 12), ("Cliente", "cus_name", 38), ("Mod. pago", "paymentmethod", 12),
     ("Convenio", "agreement", 12), ("Nº cuotas", "num_installments", 9), ("Cuota", "installment_amount", 11),
     ("Monto", "amount", 12), ("Pago inicial", "downpayment", 11), ("Pagos", "paid_amount", 12),
-    ("Descuentos", "discounted_amount", 11), ("Deuda", "debt", 12), ("Préstamos", "ploan_debt", 12), ("Fecha", "date", 11), ("Pagado?", "paid", 9),
+    ("Descuentos", "discounted_amount", 11), ("Deuda", "debt", 12), ("Préstamos", "ploan_debt", 12), ("Fecha", "date", 11), ("Pagado?", "paid", 9), ("Comprobante", "emission", 14),
     ("Vendedor", "salesman", 28), ("Registro", "add_time", 17), ("Registrado por", "add_by", 24),
 ]
 
@@ -386,7 +398,11 @@ def export_credits(
 
     # Una sola consulta con los totales de todos los créditos filtrados (sin lista de ids: es más rápido así).
     agg_stmt, (inst, _p, _r) = with_aggregates(base, Credit.id, today)
-    agg_stmt = agg_stmt.add_columns(func.coalesce(inst.c.disc, 0).label("discounted"))
+    if cols.emission:  # el filtro ya deja un solo estado (y ya unió esas tablas)
+        state = literal(cols.emission)
+    else:
+        agg_stmt, state, _due, _covered = emission.join_state(agg_stmt)
+    agg_stmt = agg_stmt.add_columns(func.coalesce(inst.c.disc, 0).label("discounted"), _state_col(state))
     # joinedload: con miles de créditos, selectinload haría cientos de consultas IN (lento por la red).
     joined = (joinedload(Credit.store), joinedload(Credit.paymentmethod), joinedload(Credit.agreement),
               joinedload(Credit.voucherpack), joinedload(Credit.customer))
@@ -398,6 +414,8 @@ def export_credits(
             v = r[key]
             if key == "paid":
                 v = "SÍ" if v else "NO"
+            elif key == "emission":
+                v = emission.LABELS.get(v)
             elif key == "ploan_debt" and not r["ploan_count"]:
                 v = None  # sin préstamo: celda vacía
             elif isinstance(v, Decimal):
@@ -441,20 +459,28 @@ def _unit_labels(db: Session, line_ids: list[int]) -> dict[int, list[dict[str, s
     return out
 
 
-def _lines(db: Session, sale: Sale | None) -> list[CreditLineOut]:
+def _lines(db: Session, sale: Sale | None, tags: dict[int, dict] | None = None) -> list[CreditLineOut]:
     if sale is None:
         return []
     units = _unit_labels(db, [l.id for l in sale.lines])
     return [CreditLineOut(product_code=l.product.code, description=l.description or l.product.name, quantity=l.quantity,
-                          price=l.price, total=l.total, refinanced_credit_id=l.credit_id, units=units.get(l.id, []))
+                          price=l.price, total=l.total, refinanced_credit_id=l.credit_id, units=units.get(l.id, []),
+                          **({"emission": t["state"], "edocs": t["docs"]} if (t := (tags or {}).get(l.id)) else {}))
             for l in sale.lines]
+
+
+@router.get("/credits/emission", response_model=ApiResponse[EmissionSummary])
+def emission_summary(db: Session = Depends(get_db), _: Employee = Depends(get_current_user)):
+    """Control de emisión: cuántos contratos tienen su comprobante y cuántos faltan, de todas las sedes."""
+    return ApiResponse(data=EmissionSummary(since=get_settings().edoc_control_from, states=emission.summary(db)))
 
 
 @router.get("/credits/{credit_id}", response_model=ApiResponse[CreditOut])
 def get_credit(credit_id: int, db: Session = Depends(get_db), _: Employee = Depends(get_current_user)):
     today = date.today()
     stmt, (inst_agg, _p, _r) = with_aggregates(select(Credit).where(Credit.id == credit_id, Credit.deleted.is_not(True)), Credit.id, today, [credit_id])
-    stmt = stmt.add_columns(func.coalesce(inst_agg.c.disc, 0).label("discounted"))
+    stmt, state, _due, _covered = emission.join_state(stmt, [credit_id])
+    stmt = stmt.add_columns(func.coalesce(inst_agg.c.disc, 0).label("discounted"), _state_col(state))
     row = db.execute(stmt.options(*_credit_detail_opts)).first()
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Crédito no encontrado")
@@ -469,7 +495,7 @@ def get_credit(credit_id: int, db: Session = Depends(get_db), _: Employee = Depe
                       .options(joinedload(Payment.paymentmethod)).order_by(Payment.date, Payment.id)).all()
     wc = c.customer.workcenter if c.customer else None
     return ApiResponse(data=CreditOut(
-        **summary,
+        **summary, paymentmethod_id=c.paymentmethod_id, agreement_id=c.agreement_id, as_date=c.as_date,
         payment_frequency=c.payment_frequency, cus_address=c.cus_address,
         cus_phone=(c.customer.phonemobile or c.customer.phone) if c.customer else None,
         cus_cellphone=c.customer.phonemobile if c.customer else None,
@@ -479,7 +505,7 @@ def get_credit(credit_id: int, db: Session = Depends(get_db), _: Employee = Depe
         workcenter=wc.name if wc else None, note=c.note,
         refinanced_into=row.refinanced_into, pending_deletion=pending_out(db, "credit", c.id),
         refinances=list(db.scalars(select(CreditUnion.origin_id).where(CreditUnion.target_id == c.id))),
-        sale_id=sale.id if sale else None, lines=_lines(db, sale),
+        sale_id=sale.id if sale else None, lines=_lines(db, sale, emission.by_line(db, sale) if sale and row.emission else None),
         installments=[InstallmentOut(**{**i, "overdue": i["overdue"] and not row.refinanced_into})
                       for i in insts],
         payments=[PaymentOut(id=p.id, date=p.date, amount=p.amount, installment_num=inst_num.get(p.installment_id),
@@ -657,6 +683,9 @@ def _sale_ids(db: Session, base, sort: str | None, offset: int | None = None, li
     return [], db.scalar(select(func.count()).select_from(base.with_only_columns(Sale.id).subquery())) or 0
 
 
+EDOC_ATTENTION = ["ERROR", "RECHAZADO", "PENDIENTE", "ENVIANDO", "OBSERVADO", "ACEPTADO"]
+
+
 def _sale_rows(db: Session, stmt, joined: bool = False) -> dict[int, dict]:
     """Resumen de las ventas de ``stmt`` con lo cobrado y el vendedor, por id."""
     paid = _sale_paid()
@@ -667,13 +696,18 @@ def _sale_rows(db: Session, stmt, joined: bool = False) -> dict[int, dict]:
     if joined:
         rows = rows.unique()
     out = {s.id: _sale_summary(s, p, e.fullname if e else None) for s, p, e in rows.all()}
-    # Sin número de talonario = venta con comprobante electrónico: se muestra el suyo (el último, si uno fue rechazado)
+    # Sin número de talonario = venta con comprobante electrónico: se muestra el de cada empresa (el último, si uno fue rechazado)
     electronic = [i for i, r in out.items() if r["number"] == NO_NUMBER and r["voucher_type"] != "C"]
     if electronic and tables_ready():
-        for d in db.execute(select(EDoc.id, EDoc.sale_id, EDoc.series, EDoc.number, EDoc.status)
+        docs: dict[int, dict] = {}
+        for d in db.execute(select(EDoc.id, EDoc.sale_id, EDoc.issuer_id, EDoc.series, EDoc.number, EDoc.status)
                             .where(EDoc.sale_id.in_(electronic), EDoc.environment == "PRODUCCION").order_by(EDoc.id)):
-            r, label = out[d.sale_id], f"{d.series}-{d.number:06d}"
-            r.update(number=label, voucher=f"{VOUCHER_TYPES[r['voucher_type']]} {label}", edoc_id=d.id, edoc_status=d.status)
+            docs.setdefault(d.sale_id, {})[d.issuer_id] = d
+        for sale_id, by_issuer in docs.items():
+            r, own = out[sale_id], sorted(by_issuer.values(), key=lambda d: d.id)
+            label = " y ".join(f"{d.series}-{d.number:06d}" for d in own)
+            worst = min(own, key=lambda d: EDOC_ATTENTION.index(d.status))  # el que necesita atención, si hay alguno
+            r.update(number=label, voucher=f"{VOUCHER_TYPES[r['voucher_type']]} {label}", edoc_id=worst.id, edoc_status=worst.status)
     return out
 
 

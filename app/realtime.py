@@ -326,7 +326,7 @@ _SALES = ["credits", "credit", "sales", "sale", "stock", "stock-units", "stock-m
 INVALIDATION: list[tuple[str, list[str], list[str]]] = [
     ("/api/contracts", _SALES, ["analytics"]),
     ("/api/sales", _SALES + ["edocs"], ["analytics"]),
-    ("/api/edocs", ["edocs", "sale", "sales"], []),
+    ("/api/edocs", ["edocs", "sale", "sales", "credit", "credits"], []),
     ("/api/credits", _SALES + ["admin"], ["analytics"]),
     ("/api/collections/process", ["collections", "credits", "credit", "count", "deduction-batches"], []),
     ("/api/collections", [], []),

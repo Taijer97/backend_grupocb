@@ -410,6 +410,18 @@ class CreditSummaryOut(BaseModel):
     ploan_count: int = 0
     ploan_debt: Decimal = Decimal(0)
     ploan_overdue: int = 0  # cuotas vencidas de esos préstamos
+    emission: str | None = None  # comprobante electrónico: SIN_EMITIR | PARCIAL | POR_CONFIRMAR | EMITIDO; None = no se controla
+
+
+class EmissionCount(BaseModel):
+    state: str
+    count: int
+    missing: Decimal  # S/ que falta emitir
+
+
+class EmissionSummary(BaseModel):
+    since: date_ | None  # None = todos los contratos
+    states: list[EmissionCount]  # vacío si la emisión electrónica todavía no está instalada
 
 
 class CustomerLoanBrief(BaseModel):
@@ -429,9 +441,24 @@ class CreditLineOut(BaseModel):
     total: Decimal | None
     refinanced_credit_id: int | None
     units: list[dict[str, str]] = []
+    emission: str | None = None  # como en CreditSummaryOut, de este producto
+    edocs: list[str] = []  # comprobantes que lo llevan
+
+
+class CreditNoteIn(BaseModel):
+    note: str = Field("", max_length=5000)
+
+
+class PaymentOptionsIn(BaseModel):
+    paymentmethod_id: int
+    agreement_id: int
+    as_date: date_ | None = None  # fecha de inicio alternativa; None = la del contrato
 
 
 class CreditOut(CreditSummaryOut):
+    paymentmethod_id: int
+    agreement_id: int | None
+    as_date: date_ | None  # fecha de inicio alternativa
     pending_deletion: "DeletionPendingOut | None" = None
     payment_frequency: str | None
     cus_address: str | None
@@ -550,11 +577,15 @@ class ContractIn(BaseModel):
 
 
 # ---------- Registro de venta con boleta / factura ----------
+class SaleLineIn(ContractLineIn):
+    issuer_id: int | None = None  # empresa que lo emite, solo si salió de almacenes de varias
+
+
 class SaleIn(BaseModel):
     voucher_type: Literal["T", "I"]  # T = boleta, I = factura
     store_id: int
-    # Con comprobante electrónico va point_id y el número lo pone el sistema; sin él, el del talonario
-    point_id: int | None = None
+    # Con comprobante electrónico el número lo pone el sistema (uno por cada empresa); si no, va el del talonario
+    electronic: bool = False
     voucher_series: int | None = Field(None, gt=0, lt=1000)
     voucher_num: int | None = Field(None, gt=0, lt=10_000_000)
     date: date_
@@ -565,7 +596,7 @@ class SaleIn(BaseModel):
     paymentmethod_id: int = 2  # OFICINA: las ventas al contado se cobran en caja
     salesman_id: int | None = None
     note: str | None = None
-    lines: list[ContractLineIn] = Field(min_length=1)
+    lines: list[SaleLineIn] = Field(min_length=1)
 
 
 class CurrentPacksOut(BaseModel):

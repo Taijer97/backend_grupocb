@@ -14,7 +14,7 @@ from app.realtime import invalidation_for, realtime
 from app.store_scope import forget_scopes
 from app.security import forget_auth
 from app import audit
-from app.routers import credit_eval, dev, edocs, expenses, icm, importing, live, menu_config, occasions, petty_cash, ploans, trace
+from app.routers import credit_eval, dev, edocs, edocs_external, expenses, icm, importing, live, menu_config, occasions, petty_cash, ploans, trace
 from app.routers import admin, analytics, auth, buys, categories, collections, deductions, lookups, locations_admin, monitoring, people, manufacturers, products, stock, suppliers, transfers, credits, contracts
 
 settings = get_settings()
@@ -179,6 +179,7 @@ app.include_router(occasions.router, prefix="/api", dependencies=[Depends(enforc
 app.include_router(icm.router, prefix="/api", dependencies=[Depends(enforce_permissions)])
 app.include_router(expenses.router, prefix="/api", dependencies=[Depends(enforce_permissions)])
 app.include_router(petty_cash.router, prefix="/api", dependencies=[Depends(enforce_permissions)])
+app.include_router(edocs_external.router, prefix="/api", dependencies=[Depends(enforce_permissions)])  # antes que /edocs/{id}
 app.include_router(edocs.router, prefix="/api", dependencies=[Depends(enforce_permissions)])
 app.include_router(credit_eval.router, prefix="/api", dependencies=[Depends(enforce_permissions)])
 app.include_router(collections.loan_router, prefix="/api", dependencies=[Depends(enforce_permissions)])  # antes que /ploans/{id}

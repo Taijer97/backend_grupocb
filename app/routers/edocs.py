@@ -1,6 +1,8 @@
 """Emisión electrónica: configuración, emisión de boletas y facturas, envío a SUNAT y consulta de comprobantes.
 
-- Con la empresa en PRODUCCIÓN, la venta se registra con ``point_id`` y el comprobante sale en la misma operación: la serie
+- Cada empresa emite solo lo que salió de sus almacenes (services/origin.py): una venta con productos de dos empresas da dos
+  comprobantes, cada uno con su serie.
+- Con las empresas en PRODUCCIÓN, la venta se registra con ``electronic`` y los comprobantes salen en la misma operación: la serie
   y el número los pone el sistema (la venta queda sin número de talonario). El envío va después de guardar: si SUNAT no
   responde, la venta queda registrada y el comprobante se reintenta solo cada 10 minutos.
 - En BETA no cambia el registro de ventas; desde el detalle de una venta se emiten comprobantes de prueba.
@@ -15,22 +17,25 @@ from dataclasses import asdict
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
-from typing import Literal
+from typing import Annotated, Literal
 
 import segno
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import and_, func, inspect, or_, select, update
+from sqlalchemy import and_, delete, func, inspect, literal, or_, select, union_all, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload, selectinload
 
+from app import audit
 from app.database import SessionLocal, engine, get_db
-from app.models import EDoc, EDocIssuer, EDocPoint, Employee, Sale, SaleDetail, Store, StoreEstablishmentLink
+from app.models import EDoc, EDocExternal, EDocExternalLine, EDocIssuer, EDocPoint, EDocWarehouse, Employee, InvUnit, InvUnitIdentifier, OrgLocation, Product, Sale, SaleDetail, Store, StoreEstablishmentLink, UnitTrackingTemplateLine
 from app.permissions import UI, user_perms
 from app.realtime import realtime
+from app.routers import edocs_external
 from app.schemas import ApiList, ApiResponse
 from app.security import get_current_user
 from app.services import edocs as svc
+from app.services import origin, unify_match
 from app.services.edocs import BETA, BOLETA, ERROR, FACTURA, KIND_LABEL, OFF, PENDING, PROD, REJECTED, SENDING
 from app.store_scope import check_store, store_scope
 
@@ -46,13 +51,22 @@ def tables_ready() -> bool:
     """En MySQL las tablas las crea una persona: mientras no existan, el resto del sistema funciona igual."""
     global _ready
     if not _ready:
-        _ready = inspect(engine).has_table("edoc")
+        _ready = missing_sql() is None
     return _ready
+
+
+def missing_sql() -> str | None:
+    """El archivo que falta ejecutar en MySQL, si falta alguno."""
+    tables = inspect(engine)
+    for table, name in (("edoc", "2026-12-28_emision_electronica.sql"), ("edoc_warehouse", "2026-12-28_empresa_por_almacen.sql")):
+        if not tables.has_table(table):
+            return name
+    return None
 
 
 def _need_tables() -> None:
     if not tables_ready():
-        raise HTTPException(status.HTTP_409_CONFLICT, "Falta ejecutar sql/2026-12-28_emision_electronica.sql en la base de datos.")
+        raise HTTPException(status.HTTP_409_CONFLICT, f"Falta ejecutar sql/{missing_sql()} en la base de datos.")
 
 
 def bad(m: str) -> HTTPException:
@@ -89,6 +103,7 @@ class IssuerOut(BaseModel):
     certificate_message: str
     certificate_expires: date | None
     accepted: int  # comprobantes válidos en producción
+    logo: str | None  # data:image/png;base64,…
 
 
 class EstablishmentOut(BaseModel):
@@ -98,14 +113,23 @@ class EstablishmentOut(BaseModel):
     address: str
 
 
+class WarehouseOut(BaseModel):
+    location_id: int
+    name: str
+    issuer_id: int | None
+
+
 class ConfigOut(BaseModel):
     ready: bool
+    missing: str | None = None  # archivo SQL por ejecutar
+    warehouses: list[WarehouseOut] = []
     issuers: list[IssuerOut] = []
     points: list[PointOut] = []
     establishments: list[EstablishmentOut] = []
 
 
 class EDocRow(BaseModel):
+    source: Literal["SISTEMA", "UNIFY"] = "SISTEMA"  # UNIFY: importado, solo de consulta
     id: int
     kind: str
     label: str
@@ -114,11 +138,11 @@ class EDocRow(BaseModel):
     issuer_name: str
     issuer_ruc: str
     store_name: str
-    sale_id: int
+    sale_id: int | None
     client_doc: str
     client_name: str
     total: Decimal
-    status: str
+    status: str | None  # Unify no lo informa
     sunat_code: str | None
     sunat_message: str | None
     attempts: int
@@ -147,7 +171,34 @@ class EDocOut(EDocRow):
     in_words: str
     digest: str
     qr_svg: str
+    logo: str | None
     has_cdr: bool
+
+
+class PartOut(BaseModel):
+    """Una cantidad de una línea y la empresa que la emite."""
+
+    line: int  # al registrar, la posición de la línea; en una venta ya guardada, su id
+    description: str
+    quantity: int
+    price: Decimal | None = None
+    issuer_id: int | None
+    state: str  # OK | ELEGIR (salió de almacenes de varias empresas) | SIN_EMPRESA (falta asignar el almacén)
+    options: list[int]
+    warehouses: list[str]
+    issued: str | None = None  # comprobante válido que ya la incluye
+
+
+class CompanyOut(BaseModel):
+    id: int
+    name: str
+    environment: str
+    point: PointOut | None  # con qué emite en esa tienda
+
+
+class SplitOut(BaseModel):
+    parts: list[PartOut]
+    companies: list[CompanyOut]
 
 
 def _point_out(p: EDocPoint, store: str) -> PointOut:
@@ -171,12 +222,13 @@ def _full(db: Session, d: EDoc) -> EDocOut:
     return EDocOut(**_row(d, _store_name(db, d.store_id)), trade_name=d.issuer.trade_name, fiscal_address=d.issuer.address, address=d.point.address,
                    client_doc_type=d.client_doc_type, client_address=d.client_address, igv_mode=d.igv_mode, taxable=d.taxable, exempt=d.exempt,
                    igv=d.igv, items=[ItemOut(**{k: i[k] for k in ItemOut.model_fields}) for i in json.loads(d.items_json)],
-                   in_words=svc.in_words(d.total), digest=d.digest, qr_svg=svg, has_cdr=bool(d.cdr))
+                   in_words=svc.in_words(d.total), digest=d.digest, qr_svg=svg, logo=svc.logo(d.issuer.ruc), has_cdr=bool(d.cdr))
 
 
 # ---------------------------------------------------------------- Emisión
 def _sign(d: EDoc) -> None:
-    items = [svc.Item(**{**i, **{k: Decimal(i[k]) for k in ("price", "total", "base", "igv")}}) for i in json.loads(d.items_json)]
+    items = [svc.Item(code=i["code"], description=i["description"], quantity=i["quantity"],
+                      **{k: Decimal(i[k]) for k in ("price", "total", "base", "igv")}) for i in json.loads(d.items_json)]
     view = SimpleNamespace(**{k: getattr(d, k) for k in ("issuer", "point", "kind", "series", "number", "issued_at", "client_doc_type", "client_doc",
                                                          "client_name", "client_address", "igv_mode", "taxable", "exempt", "igv", "total")}, items=items)
     try:
@@ -206,21 +258,63 @@ def _client(kind: str, doc: str, name: str, address: str | None, total: Decimal)
     return "0", "-"
 
 
-def get_point(db: Session, point_id: int, store_id: int) -> EDocPoint:
-    p = db.scalar(select(EDocPoint).where(EDocPoint.id == point_id).options(joinedload(EDocPoint.issuer)))
-    if p is None or not p.active or p.store_id != store_id:
-        raise bad("El punto de emisión no corresponde a esa tienda")
-    if p.issuer.environment == OFF:
-        raise bad(f"{p.issuer.name} no tiene activada la emisión electrónica")
+def get_point(db: Session, issuer_id: int, store_id: int) -> EDocPoint:
+    """Con qué punto emite esa empresa en esa tienda."""
+    i = db.get(EDocIssuer, issuer_id)
+    if i is None:
+        raise bad("Empresa no válida")
+    if i.environment == OFF:
+        raise bad(f"{i.name} no tiene activada la emisión electrónica")
+    p = db.scalar(select(EDocPoint).where(EDocPoint.issuer_id == issuer_id, EDocPoint.store_id == store_id, EDocPoint.active.is_(True))
+                  .options(joinedload(EDocPoint.issuer)).order_by(EDocPoint.id).limit(1))
+    if p is None:
+        raise bad(f"{i.name} no tiene punto de emisión en {_store_name(db, store_id)}")
     return p
 
 
-def issue(db: Session, sale: Sale, lines: list[SaleDetail], point: EDocPoint, kind: str, user: Employee) -> EDoc:
-    """Crea y firma el comprobante dentro de la transacción de quien llama (que hace el commit)."""
+def store_location(db: Session, store_id: int) -> int:
+    return db.scalar(select(OrgLocation.id).where(OrgLocation.store_id == store_id, OrgLocation.deleted_at.is_(None))
+                     .order_by(OrgLocation.is_active.desc(), OrgLocation.id).limit(1)) or 0
+
+
+def by_issuer(parts: list[origin.Part], names: dict[int, str]) -> dict[int, list[origin.Part]]:
+    """Las partes de cada empresa. Si a alguna le falta la empresa, no se emite nada."""
+    out: dict[int, list[origin.Part]] = {}
+    for p in parts:
+        if p.state == origin.UNASSIGNED:
+            raise bad(f"«{names[p.key]}» salió de {' y '.join(p.warehouses)}, que no tiene empresa asignada. Asígnala en Configuración de emisión.")
+        if p.issuer_id is None:
+            raise bad(f"«{names[p.key]}»: elige qué empresa lo emite")
+        out.setdefault(p.issuer_id, []).append(p)
+    return out
+
+
+def describe(db: Session, lines: list[tuple[SaleDetail, list[int]]]) -> list[str]:
+    """Descripción de cada línea con la serie, IMEI o VIN de sus equipos: es lo que sale en el comprobante."""
+    ids = [u for _, units in lines for u in units]
+    found: dict[int, list[str]] = {}
+    if ids:
+        I, T = InvUnitIdentifier, UnitTrackingTemplateLine
+        for u, label, value in db.execute(select(I.unit_id, T.field_label, I.value).join(T, T.id == I.template_line_id).where(I.unit_id.in_(ids)).order_by(I.id)):
+            if (value or "").strip():
+                found.setdefault(u, []).append(f"{label}: {value.strip()}")
+    return [" - ".join(filter(None, [ln.description or ln.product.name, "; ".join(" / ".join(found[u]) for u in units if u in found)])) for ln, units in lines]
+
+
+def issue(db: Session, sale: Sale, lines: list[tuple[SaleDetail, int, list[int]]], point: EDocPoint, kind: str, user: Employee,
+          client: tuple[str, str, str] | None = None, texts: dict[int, str] | None = None,
+          prices: dict[int, Decimal] | None = None) -> EDoc:
+    """Crea y firma el comprobante dentro de la transacción de quien llama (que hace el commit). ``lines``: (línea, cantidad, equipos).
+    Correcciones solo para el comprobante: ``client`` (documento, nombre, dirección) ``texts`` (línea → descripción) y ``prices`` (línea → precio)."""
     env = point.issuer.environment
-    items, totals = svc.compute([(ln.product.code or "", ln.description or ln.product.name, ln.quantity or 1, Decimal(ln.price or 0)) for ln in lines],
+    names = describe(db, [(ln, units) for ln, _, units in lines])
+    items, totals = svc.compute([(ln.product.code or "", (texts or {}).get(ln.id) or name, qty, (prices or {}).get(ln.id, Decimal(ln.price or 0))) for (ln, qty, _), name in zip(lines, names)],
                                 point.igv_mode)
-    doc_type, doc = _client(kind, sale.cus_idn or "", sale.cus_name or "", sale.cus_address, totals.total)
+    rows = [{**asdict(i), "line_id": ln.id} for i, (ln, _, _u) in zip(items, lines)]
+    if prices:  # para el control de emisión: cuánto de la venta cubre, aunque el comprobante diga otro monto
+        rows[0]["covers"] = float(sum(Decimal(ln.price or 0) * qty for ln, qty, _ in lines))
+    doc, name, address = client or (sale.cus_idn or "", (sale.cus_name or "").strip(), (sale.cus_address or "").strip())
+    doc_type, doc = _client(kind, doc, name, address, totals.total)
     # El punto queda bloqueado hasta el commit: dos ventas a la vez no toman el mismo número
     db.execute(select(EDocPoint.id).where(EDocPoint.id == point.id).with_for_update())
     series, start = ((point.ticket_series, point.ticket_start) if kind == BOLETA else (point.invoice_series, point.invoice_start))
@@ -231,9 +325,9 @@ def issue(db: Session, sale: Sale, lines: list[SaleDetail], point: EDocPoint, ki
         raise bad(f"La serie {series} ya no tiene números disponibles")
     now = svc.now_pe()
     d = EDoc(issuer=point.issuer, point=point, store_id=sale.store_id, sale_id=sale.id, environment=env, kind=kind, series=series, number=number,
-             issued_at=now, client_doc_type=doc_type, client_doc=doc, client_name=sale.cus_name.strip(),
-             client_address=(sale.cus_address or "").strip() or None, igv_mode=point.igv_mode, taxable=totals.taxable, exempt=totals.exempt,
-             igv=totals.igv, total=totals.total, items_json=json.dumps([asdict(i) for i in items], default=str, ensure_ascii=False),
+             issued_at=now, client_doc_type=doc_type, client_doc=doc, client_name=name,
+             client_address=address or None, igv_mode=point.igv_mode, taxable=totals.taxable, exempt=totals.exempt,
+             igv=totals.igv, total=totals.total, items_json=json.dumps(rows, default=str, ensure_ascii=False),
              status=PENDING, attempts=0, add_by=user.fullname, add_time=now, digest="", xml="")
     _sign(d)
     db.add(d)
@@ -266,7 +360,7 @@ def deliver(doc_id: int) -> None:
         db.execute(update(EDoc).where(EDoc.id == doc_id).values(
             status=r.status, sunat_code=r.code, sunat_message=r.message[:4000], **({"cdr": r.cdr.decode("utf-8", "replace")} if r.cdr else {})))
         db.commit()
-    realtime.invalidate(["edocs", "sale", "sales"])
+    realtime.invalidate(["edocs", "sale", "sales", "credits", "credit"])
     if prod and r.status in (REJECTED, ERROR):
         realtime.notify("SUNAT no aceptó un comprobante", f"{label}: {r.message[:160]}", screens=[UI["comprobantes"]],
                         link=f"/emision/comprobantes?venta={sale_id}", tone="warn")
@@ -291,36 +385,160 @@ async def retry_loop() -> None:
             log.exception("No se pudieron reintentar los comprobantes pendientes")
 
 
+def sale_split(db: Session, sale: Sale, chosen: dict[int, int] | None = None) -> tuple[list[origin.Part], dict[int, SaleDetail]]:
+    """Las líneas con comprobante de una venta guardada, repartidas por empresa. La deuda refinanciada no entra."""
+    lines = {ln.id: ln for ln in sale.lines if ln.credit_id is None and Decimal(ln.price or 0) > 0 and (ln.quantity or 0) > 0}
+    units: dict[int, list[int]] = {}
+    if lines:
+        for u, line in db.execute(select(InvUnit.id, InvUnit.sales_order_line_id).where(InvUnit.sales_order_line_id.in_(lines))):
+            units.setdefault(line, []).append(u)
+    parts = origin.split(db, store_location(db, sale.store_id),
+                         [origin.Line(i, ln.product_id, ln.quantity, units.get(i, [])[:ln.quantity]) for i, ln in lines.items()], chosen, until=sale.date)
+    return parts, lines
+
+
+def _issued(db: Session, sale_id: int) -> list[tuple[EDoc, dict[int, int]]]:
+    """Comprobantes reales y no rechazados de la venta, con la cantidad que lleva cada línea."""
+    out = []
+    for d in db.scalars(select(EDoc).where(EDoc.sale_id == sale_id, EDoc.environment == PROD, EDoc.status != REJECTED).order_by(EDoc.id)):
+        qty: dict[int, int] = {}
+        for i in json.loads(d.items_json):
+            qty[i["line_id"]] = qty.get(i["line_id"], 0) + i["quantity"]
+        out.append((d, qty))
+    for x, qty in unify_match.of_sale(db, sale_id):  # ya salieron en Unify: no se emiten otra vez, sea cual sea la empresa
+        out.append((SimpleNamespace(label=x.label, status="emitido en Unify", issuer_id=x.issuer_id, external=True), qty))
+    return out
+
+
+def _companies(db: Session, store_id: int) -> list[CompanyOut]:
+    store = _store_name(db, store_id) or ""
+    points: dict[int, EDocPoint] = {}
+    for p in db.scalars(select(EDocPoint).where(EDocPoint.store_id == store_id, EDocPoint.active.is_(True)).options(joinedload(EDocPoint.issuer))
+                        .order_by(EDocPoint.id)):
+        points.setdefault(p.issuer_id, p)
+    return [CompanyOut(id=i.id, name=i.name, environment=i.environment, point=_point_out(points[i.id], store) if i.id in points else None)
+            for i in db.scalars(select(EDocIssuer).order_by(EDocIssuer.id))]
+
+
+def _get_sale(db: Session, sale_id: int, scope: int | None, lock: bool = False) -> Sale:
+    stmt = select(Sale).where(Sale.id == sale_id, Sale.deleted.is_(False)).options(selectinload(Sale.lines).selectinload(SaleDetail.product))
+    sale = db.scalar(stmt.with_for_update(of=Sale) if lock else stmt)
+    if sale is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Venta no encontrada")
+    check_store(sale.store_id, scope, "venta")
+    return sale
+
+
+@router.get("/split", response_model=ApiResponse[SplitOut])
+def split_draft(store_id: int, line: list[str] = Query([], max_length=200, description="producto:cantidad:equipo.equipo"),
+                db: Session = Depends(get_db)):
+    """Al registrar una venta: qué empresa emite cada producto elegido."""
+    if not tables_ready():
+        return ApiResponse(data=SplitOut(parts=[], companies=[]))
+    lines = []
+    for n, text in enumerate(line):
+        try:
+            p, qty, units = text.split(":")
+            lines.append(origin.Line(n, int(p), int(qty), [int(u) for u in units.split(".") if u][:int(qty)]))
+        except ValueError:
+            raise bad("Línea no válida") from None
+    names = dict(db.execute(select(Product.id, Product.name).where(Product.id.in_({ln.product_id for ln in lines}))).all()) if lines else {}
+    parts = origin.split(db, store_location(db, store_id), [ln for ln in lines if ln.quantity > 0]) if lines else []
+    return ApiResponse(data=SplitOut(companies=_companies(db, store_id), parts=[
+        PartOut(line=p.key, description=names.get(lines[p.key].product_id, ""), **{k: getattr(p, k) for k in ("quantity", "issuer_id", "state", "options", "warehouses")})
+        for p in parts]))
+
+
+@router.get("/sale/{sale_id}/split", response_model=ApiResponse[SplitOut])
+def split_sale(sale_id: int, db: Session = Depends(get_db), scope: int | None = Depends(store_scope)):
+    """En el detalle de una venta o contrato: qué empresa emite cada producto y cuáles ya tienen comprobante."""
+    if not tables_ready():
+        return ApiResponse(data=SplitOut(parts=[], companies=[]))
+    sale = _get_sale(db, sale_id, scope)
+    parts, lines = sale_split(db, sale)
+    done = _issued(db, sale_id)
+    out = []
+    for p, name in zip(parts, describe(db, [(lines[p.key], p.units) for p in parts])):
+        ln = lines[p.key]
+        # Una línea sin origen seguro ya emitida: la empresa es la de su comprobante
+        docs = [d for d, qty in done if p.key in qty and (d.issuer_id == p.issuer_id or p.issuer_id is None or getattr(d, "external", False))]
+        out.append(PartOut(line=p.key, description=name, price=ln.price, quantity=p.quantity, state=p.state, options=p.options,
+                           warehouses=p.warehouses, issuer_id=docs[-1].issuer_id if docs else p.issuer_id, issued=docs[-1].label if docs else None))
+    return ApiResponse(data=SplitOut(parts=out, companies=_companies(db, sale.store_id)))
+
+
+def _one_line(s: str) -> str:
+    return "".join(c for c in " ".join(s.split()) if c.isprintable())
+
+
 class EmitIn(BaseModel):
     sale_id: int
-    point_id: int
+    issuer_id: int
+    chosen: dict[int, int] = {}  # línea → empresa, para las que salieron de almacenes de varias
+    # Correcciones que van solo al comprobante; la venta no cambia
+    client_doc: str | None = Field(None, max_length=11)
+    client_name: str | None = Field(None, min_length=1, max_length=255)
+    client_address: str | None = Field(None, max_length=255)
+    descriptions: dict[int, Annotated[str, Field(min_length=1, max_length=500)]] = {}
+    prices: dict[int, Annotated[Decimal, Field(gt=0, le=999_999, decimal_places=2)]] = {}
+    price_reason: str = Field("", max_length=200)  # obligatorio si algún precio cambia
+
+    @field_validator("client_doc", "client_name", "client_address", mode="before")
+    @classmethod
+    def _tidy(cls, v):
+        return _one_line(v).upper() if isinstance(v, str) else v
+
+    @field_validator("descriptions", mode="before")
+    @classmethod
+    def _tidy_all(cls, v):
+        return {k: _one_line(x) if isinstance(x, str) else x for k, x in v.items()} if isinstance(v, dict) else v
 
 
 @router.post("/emit", response_model=ApiResponse[EDocOut], status_code=201)
 def emit(body: EmitIn, tasks: BackgroundTasks, db: Session = Depends(get_db), user: Employee = Depends(get_current_user),
          scope: int | None = Depends(store_scope)):
-    """Desde el detalle de una venta o contrato: comprobante de prueba (BETA), boleta de un contrato, o uno nuevo si el anterior fue rechazado."""
+    """Desde el detalle de una venta o contrato, el comprobante de una empresa por sus productos: de prueba (BETA), la boleta de un
+    contrato, o uno nuevo si el anterior fue rechazado."""
     _need_tables()
     # La venta queda bloqueada hasta el commit: dos clics (o dos personas) no emiten dos comprobantes
-    sale = db.scalar(select(Sale).where(Sale.id == body.sale_id, Sale.deleted.is_(False)).with_for_update(of=Sale)
-                     .options(selectinload(Sale.lines).selectinload(SaleDetail.product)))
-    if sale is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Venta no encontrada")
-    check_store(sale.store_id, scope, "venta")
+    sale = _get_sale(db, body.sale_id, scope, lock=True)
     kind = FACTURA if sale.voucher_type == "I" else BOLETA
     if not user_perms(db, user.id).allows((UI["factura" if kind == FACTURA else "boleta"],), "add"):
         raise HTTPException(status.HTTP_403_FORBIDDEN, f"Tu rol no tiene permiso para emitir {'facturas' if kind == FACTURA else 'boletas'}.")
-    point = get_point(db, body.point_id, sale.store_id)
+    point = get_point(db, body.issuer_id, sale.store_id)
+    parts, by_id = sale_split(db, sale, body.chosen)
+    if not by_id:
+        raise bad("No hay productos para el comprobante: solo tiene deuda refinanciada")
+    mine = [p for p in parts if p.issuer_id == body.issuer_id]
+    if not mine:
+        raise bad(f"Esta venta no tiene productos de {point.issuer.name}")
     if point.issuer.environment == PROD:
-        done = db.scalar(select(EDoc).where(EDoc.sale_id == sale.id, EDoc.environment == PROD, EDoc.status != REJECTED).limit(1))
-        if done:
-            raise HTTPException(status.HTTP_409_CONFLICT, f"Esta venta ya tiene el comprobante {done.label} ({done.status.lower()})")
+        done = _issued(db, sale.id)
+        for p in mine:
+            before = sum(qty.get(p.key, 0) for d, qty in done)
+            same = [d for d, qty in done if p.key in qty and d.issuer_id == body.issuer_id]
+            if same or before + p.quantity > by_id[p.key].quantity:
+                d = same[0] if same else next(d for d, qty in done if p.key in qty)
+                raise HTTPException(status.HTTP_409_CONFLICT, f"Esos productos ya tienen el comprobante {d.label} ({d.status.lower()})")
         if sale.voucher_type != "C" and sale.voucher_num is not None:
             raise HTTPException(status.HTTP_409_CONFLICT, "Esta venta ya tiene un comprobante físico; no se emite otro por la misma venta")
-    lines = [ln for ln in sale.lines if ln.credit_id is None and Decimal(ln.price or 0) > 0 and (ln.quantity or 0) > 0]
-    if not lines:
-        raise bad("No hay productos para el comprobante: solo tiene deuda refinanciada")
-    d = issue(db, sale, lines, point, kind, user)
+    before = {"client_doc": (sale.cus_idn or "").strip(), "client_name": (sale.cus_name or "").strip(), "client_address": (sale.cus_address or "").strip()}
+    client = {k: v if (v := getattr(body, k)) is not None else old for k, old in before.items()}
+    prices = {k: v for k, v in body.prices.items() if k in {p.key for p in mine} and v != by_id[k].price}
+    reason = _one_line(body.price_reason)
+    if prices and len(reason) < 3:
+        raise bad("Escribe el motivo del cambio de precio")
+    d = issue(db, sale, [(by_id[p.key], p.quantity, p.units) for p in mine], point, kind, user, tuple(client.values()), body.descriptions, prices)
+    changed = {k: [before[k], v] for k, v in client.items() if v != before[k]}
+    for p, old in zip(mine, describe(db, [(by_id[p.key], p.units) for p in mine])):
+        new = body.descriptions.get(p.key)
+        if new and new != old:
+            changed[f"descripción ({by_id[p.key].product.code or p.key})"] = [old, new]
+    for k, v in prices.items():
+        changed[f"precio ({by_id[k].product.code or k})"] = [str(by_id[k].price), str(v)]
+    if prices:
+        changed["motivo del precio"] = [None, reason]
+    audit.note("edoc", d.id, changed)  # quién corrigió qué, frente a lo que dice la venta
     try:
         db.commit()
     except IntegrityError:
@@ -341,13 +559,16 @@ def _get(db: Session, doc_id: int, scope: int | None) -> EDoc:
 
 
 @router.get("", response_model=ApiList[EDocRow])
-def list_edocs(q: str | None = None, state: str | None = Query(None, max_length=16), kind: Literal["01", "03"] | None = None,
-               environment: Literal["BETA", "PRODUCCION"] | None = None, issuer_id: int | None = None, sale_id: int | None = None,
+def list_edocs(q: str | None = None, state: str | None = Query(None, max_length=16), kind: Literal["01", "03", "07", "08"] | None = None,
+               source: Literal["SISTEMA", "UNIFY"] | None = None, environment: Literal["BETA", "PRODUCCION"] | None = None, issuer_id: int | None = None, sale_id: int | None = None,
                date_from: date | None = None, date_to: date | None = None, page: int = Query(1, ge=1), take: int = Query(25, ge=1, le=250),
                db: Session = Depends(get_db), scope: int | None = Depends(store_scope)):
     if not tables_ready():
         return ApiList(data=[], total=0)
-    conds = []
+    X = EDocExternal
+    # Lo de Unify no tiene estado, venta ni tienda del sistema: no entra cuando se filtra por eso
+    external = (source != "SISTEMA" and state is None and (scope is None or sale_id is not None) and environment != "BETA" and edocs_external.table_ready() and (sale_id is None or unify_match.ready()))
+    conds, xconds = [], []
     if q and q.strip():
         term = q.strip()
         series, _, num = term.upper().rpartition("-")
@@ -355,6 +576,10 @@ def list_edocs(q: str | None = None, state: str | None = Query(None, max_length=
         if num.isdigit() and len(num) < 9:
             opts.append(and_(EDoc.number == int(num), EDoc.series == series) if series else EDoc.number == int(num))
         conds.append(or_(*opts))
+        xopts = [X.client_name.ilike(f"%{term}%"), X.client_doc.like(f"%{term}%"), X.description.ilike(f"%{term}%")]
+        if num.isdigit() and len(num) < 9:
+            xopts.append(and_(X.number == int(num), X.series == series) if series else X.number == int(num))
+        xconds.append(or_(*xopts))
     for col, val in ((EDoc.status, state), (EDoc.kind, kind), (EDoc.environment, environment), (EDoc.issuer_id, issuer_id),
                      (EDoc.sale_id, sale_id), (EDoc.store_id, scope)):
         if val is not None:
@@ -363,10 +588,38 @@ def list_edocs(q: str | None = None, state: str | None = Query(None, max_length=
         conds.append(EDoc.issued_at >= datetime.combine(date_from, time.min))
     if date_to:
         conds.append(EDoc.issued_at < datetime.combine(date_to + timedelta(days=1), time.min))
-    total = db.scalar(select(func.count()).select_from(EDoc).where(*conds)) or 0
-    rows = db.execute(select(EDoc, Store.name).outerjoin(Store, Store.id == EDoc.store_id).where(*conds).options(joinedload(EDoc.issuer))
-                      .order_by(EDoc.id.desc()).offset((page - 1) * take).limit(take)).all()
-    return ApiList(data=[EDocRow(**_row(d, s)) for d, s in rows], total=total)
+    for col, val in ((X.kind, kind), (X.issuer_id, issuer_id)):
+        if val is not None:
+            xconds.append(col == val)
+    if date_from:
+        xconds.append(X.issue_date >= date_from)
+    if date_to:
+        xconds.append(X.issue_date <= date_to)
+    if sale_id is not None and external:
+        xconds.append(X.id.in_(select(EDocExternalLine.external_id).join(SaleDetail, SaleDetail.id == EDocExternalLine.saledetail_id)
+                               .where(SaleDetail.sale_id == sale_id, EDocExternalLine.excluded.is_(False))))
+    parts, total = [], 0
+    if source != "UNIFY":
+        total += db.scalar(select(func.count()).select_from(EDoc).where(*conds)) or 0
+        parts.append(select(literal(1).label("own"), EDoc.id.label("id"), func.date(EDoc.issued_at).label("day"), EDoc.number.label("number")).where(*conds))
+    if external:
+        total += db.scalar(select(func.count()).select_from(X).where(*xconds)) or 0
+        parts.append(select(literal(0).label("own"), X.id.label("id"), func.date(X.issue_date).label("day"), X.number.label("number")).where(*xconds))
+    if not parts:
+        return ApiList(data=[], total=0)
+    u = union_all(*parts).subquery()
+    page_ids = db.execute(select(u.c.own, u.c.id).order_by(u.c.day.desc(), u.c.own.desc(), u.c.number.desc(), u.c.id.desc())
+                          .offset((page - 1) * take).limit(take)).all()
+    out: dict[tuple[int, int], EDocRow] = {}
+    if ids := [i for own, i in page_ids if own]:
+        for d, s in db.execute(select(EDoc, Store.name).outerjoin(Store, Store.id == EDoc.store_id).where(EDoc.id.in_(ids)).options(joinedload(EDoc.issuer))):
+            out[1, d.id] = EDocRow(**_row(d, s))
+    if ids := [i for own, i in page_ids if not own]:
+        for x in db.scalars(select(X).where(X.id.in_(ids)).options(joinedload(X.issuer))):
+            out[0, x.id] = EDocRow(source="UNIFY", id=x.id, kind=x.kind, label=x.label, environment=PROD, issued_at=datetime.combine(x.issue_date, time.min),
+                                   issuer_name=x.issuer.name, issuer_ruc=x.issuer.ruc, store_name=x.point or "—", sale_id=None, client_doc=x.client_doc,
+                                   client_name=x.client_name, total=x.total, status=None, sunat_code=None, sunat_message=None, attempts=0, add_by=x.add_by)
+    return ApiList(data=[out[own, i] for own, i in page_ids if (own, i) in out], total=total)
 
 
 @router.get("/points", response_model=ApiList[PointOut])
@@ -384,20 +637,22 @@ def usable_points(store_id: int, db: Session = Depends(get_db)):
 @router.get("/config", response_model=ApiResponse[ConfigOut])
 def config(db: Session = Depends(get_db)):
     if not tables_ready():
-        return ApiResponse(data=ConfigOut(ready=False))
+        return ApiResponse(data=ConfigOut(ready=False, missing=missing_sql()))
     done = dict(db.execute(select(EDoc.issuer_id, func.count()).where(EDoc.environment == PROD, EDoc.status.in_([svc.ACCEPTED, svc.OBSERVED]))
                            .group_by(EDoc.issuer_id)).all())
     issuers = []
     for i in db.scalars(select(EDocIssuer).order_by(EDocIssuer.id)):
         c = svc.certificate_status(i.ruc)
         issuers.append(IssuerOut(id=i.id, ruc=i.ruc, name=i.name, trade_name=i.trade_name, address=i.address, environment=i.environment,
-                                 certificate_ready=c["ready"], certificate_message=c["message"], certificate_expires=c["expires"], accepted=done.get(i.id, 0)))
+                                 certificate_ready=c["ready"], certificate_message=c["message"], certificate_expires=c["expires"], accepted=done.get(i.id, 0), logo=svc.logo(i.ruc)))
     points = db.execute(select(EDocPoint, Store.name).outerjoin(Store, Store.id == EDocPoint.store_id).options(joinedload(EDocPoint.issuer))
                         .order_by(EDocPoint.issuer_id, EDocPoint.ticket_series)).all()
     L = StoreEstablishmentLink
     est = db.execute(select(L.registration_number, L.establishment_number, L.establishment_name, L.establishment_address)
                      .where(L.terminated_at.is_(None)).distinct().order_by(L.registration_number, L.establishment_number)).all()
-    return ApiResponse(data=ConfigOut(ready=True, issuers=issuers, points=[_point_out(p, s or "—") for p, s in points],
+    warehouses = db.execute(select(OrgLocation.id, OrgLocation.name, EDocWarehouse.issuer_id).outerjoin(EDocWarehouse, EDocWarehouse.location_id == OrgLocation.id)
+                            .where(OrgLocation.warehouse_id.is_not(None), OrgLocation.deleted_at.is_(None)).order_by(OrgLocation.id)).all()
+    return ApiResponse(data=ConfigOut(ready=True, issuers=issuers, warehouses=[WarehouseOut(location_id=x, name=n, issuer_id=i) for x, n, i in warehouses], points=[_point_out(p, s or "—") for p, s in points],
                                       establishments=[EstablishmentOut(ruc=r or "", code=c or "", name=n or "", address=a or "") for r, c, n, a in est]))
 
 
@@ -446,6 +701,27 @@ def edit_issuer(issuer_id: int, body: IssuerIn, db: Session = Depends(get_db), u
     return config(db)
 
 
+class LogoIn(BaseModel):
+    image: str | None = Field(max_length=svc.LOGO_BYTES * 4 // 3 + 100)  # PNG en data URL; None quita el logo
+
+
+@router.put("/issuers/{issuer_id}/logo", response_model=ApiResponse[ConfigOut])
+def set_logo(issuer_id: int, body: LogoIn, db: Session = Depends(get_db)):
+    """El logo que sale en las boletas y facturas impresas de una empresa. No forma parte de lo que se envía a SUNAT."""
+    _need_tables()
+    i = db.get(EDocIssuer, issuer_id)
+    if i is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Empresa no encontrada")
+    try:
+        svc.save_logo(i.ruc, body.image)
+    except svc.EDocError as e:
+        raise bad(str(e)) from None
+    except OSError:
+        log.exception("No se pudo guardar el logo")
+        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "No se pudo guardar el logo en la carpeta del servidor.") from None
+    return config(db)
+
+
 class PointIn(BaseModel):
     issuer_id: int
     store_id: int
@@ -470,6 +746,9 @@ def _save_point(db: Session, p: EDocPoint, body: PointIn, user: Employee) -> Non
         raise bad("Elige la empresa y la tienda")
     if p.id and p.issuer_id != body.issuer_id and db.scalar(select(EDoc.id).where(EDoc.point_id == p.id).limit(1)):
         raise HTTPException(status.HTTP_409_CONFLICT, "Este punto ya emitió comprobantes: crea otro para la otra empresa")
+    if body.active and db.scalar(select(EDocPoint.id).where(EDocPoint.issuer_id == body.issuer_id, EDocPoint.store_id == body.store_id,
+                                                            EDocPoint.active.is_(True), EDocPoint.id != (p.id or 0)).limit(1)):
+        raise HTTPException(status.HTTP_409_CONFLICT, "Esa empresa ya tiene un punto de emisión activo en esa tienda")
     for k, v in body.model_dump().items():
         setattr(p, k, v)
     p.address = body.address.strip()
@@ -499,6 +778,32 @@ def edit_point(point_id: int, body: PointIn, db: Session = Depends(get_db), user
     return config(db)
 
 
+class WarehouseIn(BaseModel):
+    issuer_id: int | None
+
+
+@router.put("/warehouses/{location_id}", response_model=ApiResponse[ConfigOut])
+def set_warehouse(location_id: int, body: WarehouseIn, db: Session = Depends(get_db), user: Employee = Depends(get_current_user)):
+    """Empresa dueña de un almacén. No cambia los comprobantes ya emitidos."""
+    _need_tables()
+    loc = db.get(OrgLocation, location_id)
+    if loc is None or loc.warehouse_id is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Almacén no encontrado")
+    if body.issuer_id is not None and db.get(EDocIssuer, body.issuer_id) is None:
+        raise bad("Empresa no válida")
+    row = db.get(EDocWarehouse, location_id)
+    if body.issuer_id is None:
+        if row:
+            db.delete(row)
+    else:
+        if row is None:
+            row = EDocWarehouse(location_id=location_id)
+            db.add(row)
+        row.issuer_id, row.upd_by, row.upd_time = body.issuer_id, user.fullname, svc.now_pe()
+    db.commit()
+    return config(db)
+
+
 # ---------------------------------------------------------------- Un comprobante (después de las rutas fijas)
 @router.get("/{doc_id}", response_model=ApiResponse[EDocOut])
 def get_edoc(doc_id: int, db: Session = Depends(get_db), scope: int | None = Depends(store_scope)):
@@ -522,6 +827,22 @@ class SendIn(BaseModel):
     client_doc: str | None = Field(None, max_length=11)
     client_name: str | None = Field(None, max_length=255)
     client_address: str | None = Field(None, max_length=255)
+
+
+@router.delete("/{doc_id}", response_model=ApiResponse[None])
+def delete_test(doc_id: int, db: Session = Depends(get_db), scope: int | None = Depends(store_scope)):
+    """Elimina un comprobante de prueba. Uno real no se borra nunca, ni siquiera rechazado: su número ya se usó."""
+    d = _get(db, doc_id, scope)
+    if d.environment != BETA:
+        raise HTTPException(status.HTTP_409_CONFLICT, f"{d.label} es un comprobante real: no se puede eliminar")
+    # Con las condiciones en el propio borrado: si en este instante se empieza a enviar, no se borra
+    gone = db.execute(delete(EDoc).where(EDoc.id == doc_id, EDoc.environment == BETA, EDoc.status != SENDING)
+                      .execution_options(synchronize_session=False)).rowcount
+    if not gone:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Se está enviando a SUNAT: espera unos segundos y vuelve a intentarlo")
+    audit.note("edoc", doc_id, {"comprobante de prueba": [f"{KIND_LABEL[d.kind]} {d.label} · {d.client_name} · S/ {d.total}", None]})
+    db.commit()
+    return ApiResponse(data=None)
 
 
 @router.post("/{doc_id}/send", response_model=ApiResponse[EDocOut])
