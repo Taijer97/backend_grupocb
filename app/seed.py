@@ -244,10 +244,6 @@ def seed_credits(db) -> None:
     db.commit()
 
 
-if __name__ == "__main__":
-    run()
-
-
 # Pantallas del menú con los mismos ids que el sistema anterior (userinterface)
 SCREENS = [
     (1, None, "ROOT"),
@@ -282,3 +278,7 @@ def seed_roles(db) -> None:
         db.add(Permission(profile_id=5, ui_id=ui, view=True, add=add, edit=False, delete=False))
     admin = db.scalar(select(Employee).where(Employee.nickname == settings.seed_admin_username))
     db.add(Access(employee_id=admin.id, store_id=1, profile_id=1, is_default=True, active=True))
+
+
+if __name__ == "__main__":
+    run()
