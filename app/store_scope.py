@@ -128,6 +128,11 @@ def set_active_store(db: Session, user: Employee, store_id: int | None) -> Store
     return scope_info(db, user)
 
 
+def allowed_stores(db: Session, user: Employee) -> tuple[int, ...] | None:
+    """Todas las tiendas que el usuario puede ver, sin importar en cuál trabaja ahora; None = todas."""
+    return None if can_see_all(db, user) else tuple(sorted(s.id for s in assigned_stores(db, user)))
+
+
 def scoped(requested: int | None, scope: int | None) -> int | None:
     """Filtro de tienda que se aplica: el pedido si ve todas, si no, siempre su tienda."""
     return requested if scope is None else scope

@@ -79,3 +79,38 @@ def test_transfers_filter_by_origin_and_destination(client, auth):
     assert by_to and all(x["to_location_id"] == t["to_location_id"] for x in by_to)
     swapped = client.get("/api/transfers", headers=auth, params={"from_location_id": t["to_location_id"], "to_location_id": t["to_location_id"]}).json()
     assert swapped["total"] == 0
+
+
+def test_sales_analysis_ignores_the_chosen_store(client, auth):
+    q = {"date_from": "2000-01-01", "date_to": "2099-12-31"}
+
+    def get(who, **extra):
+        r = client.get("/api/analytics/sales", headers=who, params={**q, **extra})
+        assert r.status_code == 200, r.text
+        return r.json()["data"]
+
+    whole = get(auth)
+    client.put("/api/auth/store", headers=auth, json={"store_id": 2})
+    try:
+        assert get(auth) == whole
+        assert get(auth, store_id=1)["kpis"]["count"] == next(s["count"] for s in whole["by_store"] if s["id"] == 1)
+    finally:
+        client.put("/api/auth/store", headers=auth, json={"store_id": None})
+
+    # quien no ve todas: suma sus tiendas asignadas, trabaje en la que trabaje, y nunca las demás
+    me = _seller(client)
+    mine = sum(s["count"] for s in whole["by_store"] if s["id"] in (1, 2))
+    for store in (2, 1):
+        client.put("/api/auth/store", headers=me, json={"store_id": store})
+        assert get(me)["kpis"]["count"] == mine
+    with SessionLocal() as db:
+        a = db.scalar(select(Access).join(Employee, Employee.id == Access.employee_id).where(Employee.nickname == "vende2", Access.store_id == 1))
+        aid = a.id
+        a.active = False
+        db.commit()
+    try:
+        assert 1 not in {s["id"] for s in get(me)["by_store"]} and get(me, store_id=1)["kpis"]["count"] == 0
+    finally:
+        with SessionLocal() as db:
+            db.get(Access, aid).active = True
+            db.commit()

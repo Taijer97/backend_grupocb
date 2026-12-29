@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.store_scope import scoped, store_scope
+from app.store_scope import allowed_stores
 from app.database import get_db
 from app.models import Employee, Sale, Store
 from app.realtime import realtime
@@ -15,8 +15,11 @@ from app.security import get_current_user
 router = APIRouter(prefix="/analytics", tags=["análisis"])
 
 
-def _base(date_from: date, date_to: date, voucher_type: str | None, store_id: int | None, salesman_id: int | None):
+def _base(date_from: date, date_to: date, voucher_type: str | None, store_id: int | None, salesman_id: int | None,
+          stores: tuple[int, ...] | None):
     conds = [Sale.deleted.is_(False), Sale.date >= date_from, Sale.date <= date_to]
+    if stores is not None:
+        conds.append(Sale.store_id.in_(stores))
     if voucher_type:
         conds.append(Sale.voucher_type.in_(list(voucher_type)))
     if store_id:
@@ -39,21 +42,22 @@ def sales_analysis(
     store_id: int | None = Query(None, description="Solo esta sede"),
     salesman_id: int | None = Query(None, description="Solo este vendedor"),
     db: Session = Depends(get_db),
-    _: Employee = Depends(get_current_user),
-    scope: int | None = Depends(store_scope),
+    user: Employee = Depends(get_current_user),
 ):
-    """Guardado en caché 5 minutos; se renueva solo cuando se registra o elimina una venta o contrato."""
-    store_id = scoped(store_id, scope)  # tienda designada del usuario
-    params = {"from": date_from, "to": date_to, "type": voucher_type, "store": store_id, "salesman": salesman_id}
+    """La tienda elegida arriba no influye: manda el filtro de sedes, entre las que el usuario tiene asignadas.
+
+    Guardado en caché 5 minutos; se renueva solo cuando se registra o elimina una venta o contrato."""
+    stores = allowed_stores(db, user)
+    params = {"from": date_from, "to": date_to, "type": voucher_type, "store": store_id, "salesman": salesman_id, "stores": stores}
     return realtime.cached("analytics", params, 300,
-                           lambda: _sales_analysis(date_from, date_to, voucher_type, store_id, salesman_id, db))
+                           lambda: _sales_analysis(date_from, date_to, voucher_type, store_id, salesman_id, stores, db))
 
 
 def _sales_analysis(date_from: date, date_to: date, voucher_type: str | None, store_id: int | None,
-                    salesman_id: int | None, db: Session):
+                    salesman_id: int | None, stores: tuple[int, ...] | None, db: Session):
     if date_to < date_from:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "La fecha «hasta» es anterior a «desde»")
-    conds = _base(date_from, date_to, voucher_type, store_id, salesman_id)
+    conds = _base(date_from, date_to, voucher_type, store_id, salesman_id, stores)
     total_expr, count_expr = func.coalesce(func.sum(Sale.total), 0), func.count(Sale.id)
 
     # Periodo anterior de la misma duración, para comparar
@@ -61,16 +65,16 @@ def _sales_analysis(date_from: date, date_to: date, voucher_type: str | None, st
     prev_to = date_from - timedelta(days=1)
     prev_from = prev_to - timedelta(days=days - 1)
     cur = db.execute(select(total_expr, count_expr).where(*conds)).one()
-    prev = db.execute(select(total_expr, count_expr).where(*_base(prev_from, prev_to, voucher_type, store_id, salesman_id))).one()
+    prev = db.execute(select(total_expr, count_expr).where(*_base(prev_from, prev_to, voucher_type, store_id, salesman_id, stores))).one()
 
     # Cada ranking ignora su propio filtro (muestra todas las sedes, resaltando la elegida en la página),
     # pero sí aplica los demás: elegir un vendedor muestra en qué sedes vendió, y al revés.
     by_store = db.execute(
         select(Store.id, Store.name, total_expr, count_expr).join(Store, Store.id == Sale.store_id)
-        .where(*_base(date_from, date_to, voucher_type, None, salesman_id)).group_by(Store.id, Store.name).order_by(total_expr.desc())
+        .where(*_base(date_from, date_to, voucher_type, None, salesman_id, stores)).group_by(Store.id, Store.name).order_by(total_expr.desc())
     ).all()
     by_salesman_rows = db.execute(
-        select(Sale.salesman_id, total_expr, count_expr).where(*_base(date_from, date_to, voucher_type, store_id, None)).group_by(Sale.salesman_id).order_by(total_expr.desc())
+        select(Sale.salesman_id, total_expr, count_expr).where(*_base(date_from, date_to, voucher_type, store_id, None, stores)).group_by(Sale.salesman_id).order_by(total_expr.desc())
     ).all()
     names = {e.id: e.fullname for e in db.scalars(select(Employee).where(
         Employee.id.in_([r[0] for r in by_salesman_rows if r[0] is not None])))}
@@ -88,7 +92,7 @@ def _sales_analysis(date_from: date, date_to: date, voucher_type: str | None, st
         buckets[key][0] += Decimal(tot or 0)
         buckets[key][1] += cnt
 
-    last_date = db.scalar(select(func.max(Sale.date)).where(Sale.deleted.is_(False)))
+    last_date = db.scalar(select(func.max(Sale.date)).where(Sale.deleted.is_(False), *([] if stores is None else [Sale.store_id.in_(stores)])))
     return {"success": True, "data": {
         "date_from": date_from, "date_to": date_to, "prev_from": prev_from, "prev_to": prev_to,
         "granularity": "day" if daily else "month", "last_sale_date": last_date,
