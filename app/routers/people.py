@@ -23,6 +23,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.database import get_db, parallel
+from app.listing import Listing, Number, Sort, Table, Text
 from app.models import Agreement, Credit, Customer, Employee, Sale, Ubigeo, Workcenter
 from app.routers.contracts import _debts
 from app.schemas import ApiList, UbigeoOut
@@ -209,13 +210,25 @@ def _wc_out(w: Workcenter, teachers: int = 0) -> WorkcenterOut:
                          ubigeo=UbigeoOut.model_validate(w.ubigeo) if w.ubigeo else None, teachers=teachers)
 
 
+def _of(col, model, fk):
+    """Un dato de la tabla relacionada, solo si se ordena o filtra por él (sin JOIN en las demás consultas)."""
+    return select(col).where(model.id == fk).correlate(fk.class_).scalar_subquery()
+
+
+WORKCENTERS = Table([Workcenter.name, Workcenter.id], Workcenter.id, agreement=Sort(_of(Agreement.shortname, Agreement, Workcenter.agreement_id)),
+                    name=Text(Workcenter.name), district=Text(_of(Ubigeo.district, Ubigeo, Workcenter.ubigeo_id)), address=Text(Workcenter.address),
+                    reference=Text(Workcenter.reference),
+                    teachers=Number(select(func.count()).select_from(Customer).where(Customer.workcenter_id == Workcenter.id).correlate(Workcenter).scalar_subquery()))
+
+
 @router.get("/workcenters", response_model=ApiList[WorkcenterOut])
 def list_workcenters(
+    t: Listing = Depends(WORKCENTERS),
     q: str | None = None,
     agreement_id: int | None = None,
     ubigeo_id: int | None = None,
     page: int = Query(1, ge=1),
-    take: int = Query(50, ge=1, le=200),
+    take: int = Query(50, ge=1, le=250),
     db: Session = Depends(get_db),
 ):
     stmt = select(Workcenter)
@@ -227,9 +240,10 @@ def list_workcenters(
         stmt = stmt.where(Workcenter.agreement_id == agreement_id)
     if ubigeo_id:
         stmt = stmt.where(Workcenter.ubigeo_id == ubigeo_id)
-    total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
-    rows = db.scalars(stmt.options(selectinload(Workcenter.agreement), selectinload(Workcenter.ubigeo))
-                      .order_by(Workcenter.name, Workcenter.id).offset((page - 1) * take).limit(take)).all()
+    stmt = t.where(stmt)
+    total = db.scalar(select(func.count()).select_from(stmt.with_only_columns(Workcenter.id).subquery())) or 0
+    rows = db.scalars(t.order(stmt.options(selectinload(Workcenter.agreement), selectinload(Workcenter.ubigeo)))
+                      .offset((page - 1) * take).limit(take)).all()
     counts = dict(db.execute(select(Customer.workcenter_id, func.count()).where(Customer.workcenter_id.in_([w.id for w in rows]))
                              .group_by(Customer.workcenter_id)).all()) if rows else {}
     return ApiList(data=[_wc_out(w, counts.get(w.id, 0)) for w in rows], total=total)
@@ -286,15 +300,23 @@ def _fullname1(c: Customer) -> str:
     return " ".join(x for x in (c.lastpatname, c.lastmatname, c.firstname) if x)
 
 
+TEACHERS = Table([Customer.fullname1, Customer.id], Customer.id, name=Text(Customer.fullname1), dni=Text(Customer.dni), codmod=Text(Customer.ca_modularcode),
+                 agreement=Sort(_of(Agreement.shortname, Agreement, Customer.agreement_id)), workcenter=Text(_of(Workcenter.name, Workcenter, Customer.workcenter_id)),
+                 income=Number(Customer.ca_income), netincome=Number(Customer.ca_netincome), creditlimit=Number(Customer.ca_creditlimit),
+                 credits=Number(select(func.count()).select_from(Credit).where(Credit.customer_id == Customer.id, func.coalesce(Credit.deleted, False).is_(False))
+                                .correlate(Customer).scalar_subquery()), state=Sort(Customer.ca_conditioncode))
+
+
 @router.get("/teachers", response_model=ApiList[TeacherRow])
 def list_teachers(
+    t: Listing = Depends(TEACHERS),
     q: str | None = Query(None, description="Nombre, DNI o código modular"),
     agreement_id: int | None = None,
     workcenter_id: int | None = None,
     condition: str | None = Query(None, pattern="^[ACU]$"),
     is_customer: bool | None = None,
     page: int = Query(1, ge=1),
-    take: int = Query(50, ge=1, le=200),
+    take: int = Query(50, ge=1, le=250),
     db: Session = Depends(get_db),
 ):
     stmt = select(Customer)
@@ -312,10 +334,11 @@ def list_teachers(
         stmt = stmt.where(Customer.ca_conditioncode == condition)
     if is_customer is not None:
         stmt = stmt.where(func.coalesce(Customer.is_customer, False).is_(is_customer))
+    stmt = t.where(stmt)
 
     def page_rows(sess: Session) -> list[TeacherRow]:
-        customers = sess.scalars(stmt.options(joinedload(Customer.agreement), joinedload(Customer.workcenter))
-                                 .order_by(Customer.fullname1, Customer.id).offset((page - 1) * take).limit(take)).unique().all()
+        customers = sess.scalars(t.order(stmt.options(joinedload(Customer.agreement), joinedload(Customer.workcenter)))
+                                 .offset((page - 1) * take).limit(take)).unique().all()
         counts = dict(sess.execute(select(Credit.customer_id, func.count()).where(
             Credit.customer_id.in_([c.id for c in customers]), func.coalesce(Credit.deleted, False).is_(False))
             .group_by(Credit.customer_id)).all()) if customers else {}

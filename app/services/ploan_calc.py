@@ -11,7 +11,7 @@
 import calendar
 from dataclasses import dataclass
 from datetime import date
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
 
 CENT = Decimal("0.01")
 
@@ -39,8 +39,16 @@ def add_months(d: date, months: int, day: int) -> date:
 
 
 def schedule(amount: Decimal, rate: Decimal, count: int, payment_day: int, start: date, grace: int = 0) -> list[Row]:
-    interest = r2(amount * rate / 100)
-    cap, inte = r2(amount / count), r2(interest / count)
+    return split(amount, r2(amount * rate / 100), count, payment_day, start, grace)
+
+
+def split(amount: Decimal, interest: Decimal, count: int, payment_day: int, start: date, grace: int = 0) -> list[Row]:
+    """Reparte un capital y un interés ya conocidos en partes iguales (la primera vence el mes siguiente a ``start``)."""
+    def part(total: Decimal) -> Decimal:
+        p = r2(total / count)
+        # con montos muy chicos el redondeo hacia arriba se pasaría del total
+        return p if p * (count - 1) <= total else (total / count).quantize(CENT, ROUND_DOWN)
+    cap, inte = part(amount), part(interest)
     rows = []
     for n in range(1, count + 1):
         last = n == count

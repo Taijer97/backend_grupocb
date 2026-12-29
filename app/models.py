@@ -1059,6 +1059,8 @@ class PLoanRestructuring(Base):
     recorder_id: Mapped[int | None] = mapped_column(Integer)
     approver_id: Mapped[int | None] = mapped_column(Integer)
     responsible_name: Mapped[str | None] = mapped_column(String(128))
+    # JSON para deshacer (sql/2026-12-29_reestructuracion_prestamos.sql). Diferido: el resto funciona sin la columna.
+    detail: Mapped[str | None] = mapped_column(Text, deferred=True)
 
 
 class PLoanCustomerInfo(Base):

@@ -41,6 +41,16 @@ UI = {
     "prestamos": 48, "prestamos_pagos": 49, "prestamos_cobro": 49, "prestamos_deuda": 52, "prestamos_aplazamiento": 53,
 }
 DEV_SCREENS = (62, UI["estado_apartados"], UI["auditoria"])  # 62: el módulo
+# La lista de pantallas viene del sistema anterior. En Permisos no se muestran las que aquí no controlan nada:
+# resúmenes diarios (se envían solos al dar de baja una boleta), notas de crédito y débito (van con «comprobantes»), atributos
+# de producto, procesar reporte de pagos y el grupo «Restructuración de deuda» (sus dos pantallas se muestran en Préstamos).
+HIDDEN_SCREENS = (42, 44, 45, 6, 46, 50)
+SCREEN_PARENTS = {UI["prestamos_deuda"]: 47, UI["prestamos_aplazamiento"]: 47}
+SCREEN_NAMES = {UI["comprobantes"]: "Comprobantes y notas", UI["emision_config"]: "Configuración de emisión", 47: "Préstamos personales",
+                UI["prestamos"]: "Gestión de préstamos", UI["prestamos_pagos"]: "Procesar y gestionar pagos",
+                UI["prestamos_deuda"]: "Gestionar deuda (aplazar, reprogramar, refinanciar)"}
+# Módulos que se controlan enteros con su propia fila. Los demás no la muestran: vale lo marcado en cada pantalla.
+MODULE_ROWS = {UI["comisiones"]: "Reporte y porcentajes de comisión", UI["gastos"]: "Gastos, rendiciones, caja chica y categorías"}
 ADMIN_SCREENS = (UI["usuarios"], UI["roles"], UI["permisos"], UI["convenios"], UI["registros_eliminados"])
 
 
@@ -127,6 +137,7 @@ RULES: dict[tuple[str, str], tuple[tuple[int, ...], str]] = {
     ("POST", "/api/credit-evaluations"): ((UI["creditos"], UI["contrato"]), "view"),
     ("GET", "/api/credit-evaluations"): ((UI["creditos"], UI["contrato"]), "view"),
     ("GET", "/api/credit-evaluations/{evaluation_id}"): ((UI["creditos"], UI["contrato"]), "view"),
+    ("DELETE", "/api/credit-evaluations/{evaluation_id}"): ((UI["creditos"], UI["contrato"]), "view"),  # las propias; las de otros lo revisa la ruta
     ("POST", "/api/sales"): ((UI["venta_boleta"], UI["venta_factura"]), "add"),
     ("POST", "/api/sales/{sale_id}/installments/{quota_id}/pay"): ((UI["venta_factura"],), "add"),
     ("DELETE", "/api/sales/{sale_id}/installments/{quota_id}/pay"): ((UI["venta_factura"],), "delete"),
@@ -168,7 +179,7 @@ RULES: dict[tuple[str, str], tuple[tuple[int, ...], str]] = {
     # Préstamos personales (consulta)
     ("GET", "/api/ploans"): ((UI["prestamos"],), "view"),
     ("GET", "/api/ploans/summary"): ((UI["prestamos"],), "view"),
-    ("GET", "/api/ploans/{loan_id}"): ((UI["prestamos"], UI["prestamos_pagos"]), "view"),
+    ("GET", "/api/ploans/{loan_id}"): ((UI["prestamos"], UI["prestamos_pagos"], UI["prestamos_deuda"], UI["prestamos_aplazamiento"]), "view"),
     ("GET", "/api/ploans/payments"): ((UI["prestamos_pagos"],), "view"),
     ("GET", "/api/ploans/customer/{customer_id}"): ((UI["prestamos"],), "add"),
     ("POST", "/api/ploans/quote"): ((UI["prestamos"],), "view"),
@@ -178,6 +189,15 @@ RULES: dict[tuple[str, str], tuple[tuple[int, ...], str]] = {
     ("POST", "/api/ploans/collect/process"): ((UI["prestamos_cobro"],), "add"),
     ("POST", "/api/ploans/collect/import-ugel"): ((UI["prestamos_cobro"],), "add"),
     ("POST", "/api/ploans/collect/process-report.xlsx"): ((UI["prestamos_cobro"],), "view"),
+    ("GET", "/api/ploans/debt/loans"): ((UI["prestamos_deuda"],), "view"),
+    ("GET", "/api/ploans/debt/history"): ((UI["prestamos_deuda"], UI["prestamos_aplazamiento"]), "view"),
+    ("GET", "/api/ploans/debt/due"): ((UI["prestamos_aplazamiento"],), "view"),
+    ("POST", "/api/ploans/debt/quote"): ((UI["prestamos_deuda"],), "view"),
+    ("POST", "/api/ploans/debt/defer"): ((UI["prestamos_deuda"],), "add"),
+    ("POST", "/api/ploans/debt/restructure"): ((UI["prestamos_deuda"],), "add"),
+    ("POST", "/api/ploans/debt/{restructuring_id}/undo"): ((UI["prestamos_deuda"],), "delete"),
+    ("POST", "/api/ploans/debt/mass-defer"): ((UI["prestamos_aplazamiento"],), "add"),
+    ("POST", "/api/ploans/debt/mass-undo"): ((UI["prestamos_aplazamiento"],), "delete"),
     ("POST", "/api/ploans/{loan_id}/approve"): ((UI["prestamos"],), "edit"),
     ("POST", "/api/ploans/{loan_id}/reject"): ((UI["prestamos"],), "edit"),
     # Base de datos
@@ -270,6 +290,7 @@ READS: dict[str, tuple[str, ...]] = {
     "/api/buys/export.xlsx": ("compras",),
     "/api/buys/{buy_id}": ("compras",),
     "/api/transfers": ("movimientos",),
+    "/api/transfers/export.xlsx": ("movimientos",),
     "/api/transfers/{transfer_id}": ("movimientos",),
     "/api/stock": (*_STOCK, "movimientos", *_SALE_FORMS),
     "/api/inv/units/available": ("movimientos", *_SALE_FORMS),

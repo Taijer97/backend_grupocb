@@ -215,3 +215,70 @@ def test_saves_the_proposed_credit(client, auth):
     assert saved(amount=0, months=12)["plan"] is None
     for bad in ({"amount": 100, "months": 0}, {"amount": 100, "months": 121}, {"amount": -1, "months": 12}):
         assert client.post("/api/credit-evaluations", headers=auth, json={"dni": "44556677", "boleta": BOLETA, "plan": bad}).status_code == 422
+
+
+def test_member_profile(client, auth):
+    d = client.get("/api/credit-eval/customer", headers=auth, params={"dni": "44556677"}).json()["data"]
+    c = d["customer"]
+    assert c["address"] and c["phones"] and c["modular_code"] and c["condition"] == "A"
+    rec = d["record"]
+    assert rec["total"] == rec["open"] + rec["paid"] + rec["refinanced"] and rec["open"] == len(d["credits"])
+    assert d["credits"], "el socio de prueba debe tener un contrato con saldo"
+    for x in d["credits"]:
+        one, p = client.get(f"/api/credits/{x['id']}", headers=auth).json()["data"], x["progress"]
+        owed = [i for i in one["installments"] if Decimal(i["debt"]) > 0]
+        late = [i for i in owed if i["overdue"]]
+        assert p["pending"] == len(owed) and p["overdue_count"] == len(late) == one["overdue_count"]
+        assert Decimal(p["overdue_amount"]) == sum((Decimal(i["debt"]) for i in late), Decimal(0))
+        assert p["carried"] == sum(i["additional"] for i in one["installments"])
+        assert Decimal(p["paid_amount"]) == Decimal(one["paid_amount"])
+        days = [y["date"] for y in one["payments"]]
+        assert p["last_payment_date"] == (max(days) if days else None)
+    # Quien no es socio no tiene ficha
+    none = client.get("/api/credit-eval/customer", headers=auth, params={"dni": "11112222"}).json()["data"]
+    assert none["customer"] is None and none["record"] is None and none["loans"] == []
+
+
+def test_delete_evaluation(client, auth):
+    from app.database import SessionLocal
+    from app.models import Access, CreditEvaluation, Employee, Permission, Profile, Store
+    from app.permissions import UI, forget_perms
+    from app.security import create_access_token
+
+    def save(h):
+        r = client.post("/api/credit-evaluations", headers=h, json={"dni": "44556677", "boleta": BOLETA})
+        assert r.status_code == 201, r.text
+        return r.json()["data"]["id"]
+
+    with SessionLocal() as db:  # asesor que ve créditos y registra contratos, sin permiso de eliminar
+        role = Profile(name="Asesor evaluaciones")
+        who = Employee(firstname="ASESOR", nickname="asesor.eval", email="asesor.eval@example.test", passwd="x", active=True)
+        db.add_all([role, who])
+        db.flush()
+        db.add(Permission(profile_id=role.id, ui_id=UI["creditos"], view=True, add=False, edit=False, delete=False))
+        db.add(Access(employee_id=who.id, profile_id=role.id, store_id=db.query(Store.id).first()[0], active=True, is_default=True))
+        db.commit()
+        mine = {"Authorization": f"Bearer {create_access_token(who)}"}
+    forget_perms()
+
+    other, own, own2 = save(auth), save(mine), save(mine)
+    url = "/api/credit-evaluations"
+    rows = client.get(url, headers=mine).json()["data"]
+    assert {r["id"] for r in rows} == {own, own2} and all(r["can_delete"] for r in rows)
+    assert client.delete(f"{url}/{other}", headers=mine).status_code == 403  # no la hizo quien pide eliminar
+    assert client.delete(f"{url}/{own}").status_code == 401
+    assert client.delete(f"{url}/{own}", headers=mine).status_code == 200
+    assert client.delete(f"{url}/{own}", headers=mine).status_code == 404
+    assert client.get(f"{url}/{own}", headers=mine).status_code == 404
+
+    assert all(r["can_delete"] for r in client.get(url, headers=auth).json()["data"])
+    for eid in (own2, other):  # el administrador elimina también las de otros
+        assert client.delete(f"{url}/{eid}", headers=auth).status_code == 200
+    with SessionLocal() as db:
+        assert not db.query(CreditEvaluation).filter(CreditEvaluation.id.in_([other, own, own2])).count()
+        db.query(Access).filter_by(employee_id=who.id).delete()
+        db.query(Permission).filter_by(profile_id=role.id).delete()
+        db.query(Employee).filter_by(id=who.id).delete()
+        db.query(Profile).filter_by(id=role.id).delete()
+        db.commit()
+    forget_perms()

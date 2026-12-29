@@ -114,6 +114,7 @@ Saca un respaldo antes y aplica los archivos en este orden:
 | 19 | `2026-12-28_notas_sobre_unify.sql` | Notas sobre los comprobantes importados de Unify (va **después** del 16 y del 18; una sola vez) |
 | 20 | `2026-12-28_comunicacion_baja.sql` | Baja de comprobantes ante SUNAT (va **después** del 19) |
 | 21 | `2026-12-29_facturas_al_credito.sql` | Facturas al crédito: cuotas por cobrar de la venta y las informadas a SUNAT |
+| 22 | `2026-12-29_reestructuracion_prestamos.sql` | Préstamos: guarda cómo deshacer aplazamientos, reprogramaciones y refinanciamientos |
 
 Los archivos 9, 10 y 11 se ejecutan una sola vez: si se repiten, dan error porque el índice o la columna ya existe.
 
@@ -176,6 +177,7 @@ tests/             pruebas
 - **Roles:** *Desarrollador* puede todo. *Administrador* puede todo menos el apartado Desarrollador. Los demás dependen de sus permisos por pantalla: ver, agregar, editar y eliminar.
 - **Saldo de un crédito:** monto − cuota inicial − pagado − descontado. «Pagado» no incluye la cuota inicial.
 - **Cierre de cuotas:** al procesar pagos, el saldo de una cuota cerrada pasa a una cuota adicional al final del cronograma. Todas las cuotas elegidas se guardan juntas o no se guarda ninguna.
+- **Reestructurar préstamos** (`services/ploan_restructure.py`): aplazar y reprogramar no agregan interés; refinanciar aplica la tasa elegida solo al capital que falta. La cuota movida queda «Aplazada», «Reprogramada» o «Refinanciada» y deja de contar como deuda.
 - **Refinanciación:** el crédito nuevo incluye el saldo del anterior y queda enlazado con él. El anterior no se modifica.
 - **Evaluación crediticia:** con 6 cuotas o menos se descuenta 25 % a los productos, nunca al saldo refinanciado. La regla también está en `CreditEvaluation.tsx`, en el frontend: cámbiala en los dos lados.
 - **Compras:** el costo del producto se reemplaza por el de la última compra, con IGV; no es un promedio. Anular una compra crea un movimiento contrario y se rechaza si no hay stock suficiente.

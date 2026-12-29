@@ -81,3 +81,42 @@ def test_changes_apply_without_new_login(client, auth):
     assert r.status_code == 200, r.text
     assert client.get("/api/teachers", headers=me).status_code == 403
     assert client.get("/api/auth/me", headers=me).json()["data"]["permissions"]["screens"].get(str(UI["docentes"]), []) == []
+
+
+def test_unused_screens_are_not_listed():
+    """En Permisos no salen las pantallas heredadas que no controlan nada; si alguna se empieza a usar, hay que mostrarla."""
+    from app.permissions import HIDDEN_SCREENS, MODULE_ROWS, READS, RULES, SCREEN_NAMES
+
+    used = {i for screens, _ in RULES.values() for i in screens} | {UI[k] for keys in READS.values() for k in keys}
+    assert not used & set(HIDDEN_SCREENS) and set(MODULE_ROWS) <= used and set(SCREEN_NAMES) - {47} <= used
+
+
+def test_hidden_screens_keep_their_permissions(client, auth):
+    from app.database import SessionLocal
+    from app.models import UserInterface
+    from app.permissions import HIDDEN_SCREENS, SCREEN_NAMES
+
+    hidden, named = HIDDEN_SCREENS[0], UI["comprobantes"]
+    with SessionLocal() as db:
+        parent = db.query(UserInterface.parent_id).filter(UserInterface.parent_id.is_not(None)).first()[0]
+        added = [i for i in (hidden, named) if db.get(UserInterface, i) is None]
+        for i in added:
+            db.add(UserInterface(id=i, parent_id=parent, name="HEREDADA", position=99, active=True))
+        role = Profile(name="Rol con pantalla oculta")
+        db.add(role)
+        db.commit()
+        rid = role.id
+    listed = {s["id"]: s["name"] for s in client.get("/api/admin/screens", headers=auth).json()["data"]}
+    assert hidden not in listed and listed[named] == SCREEN_NAMES[named]
+    url = f"/api/admin/roles/{rid}/permissions"
+    row = {"ui_id": hidden, "view": True, "add": True, "edit": False, "delete": False}
+    assert client.put(url, headers=auth, json=[row]).status_code == 200
+    kept = client.get(url, headers=auth).json()["data"]  # la pantalla reenvía todo lo que recibe, también lo oculto
+    assert row in kept
+    assert row in client.put(url, headers=auth, json=kept).json()["data"]
+    with SessionLocal() as db:
+        db.query(Permission).filter_by(profile_id=rid).delete()
+        db.query(Profile).filter_by(id=rid).delete()
+        for i in added:
+            db.query(UserInterface).filter_by(id=i).delete()
+        db.commit()

@@ -3,6 +3,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.database import get_db
+from app.listing import Listing, Sort, Table, Text
 from app.models import Buy, Supplier, Ubigeo
 from app.schemas import ApiList, ApiResponse, SupplierIn, SupplierOut
 from app.security import get_current_user
@@ -10,8 +11,17 @@ from app.security import get_current_user
 router = APIRouter(prefix="/suppliers", tags=["proveedores"], dependencies=[Depends(get_current_user)])
 
 
+# La ciudad escrita a mano o, si falta, la del ubigeo: lo mismo que se ve en la tabla
+_place = func.coalesce(func.nullif(Supplier.city, ""), select(func.concat(Ubigeo.region, " ", Ubigeo.province, " ", Ubigeo.district))
+                       .where(Ubigeo.id == Supplier.ubigeo_id).correlate(Supplier).scalar_subquery())
+_phone = func.coalesce(func.nullif(Supplier.phonemobile, ""), Supplier.phone)
+TABLE = Table([Supplier.name, Supplier.id], Supplier.id, idn=Text(Supplier.idn), name=Text(Supplier.name), city=Text(_place), phone=Text(_phone),
+              email=Text(Supplier.email), address=Text(Supplier.address), state=Sort(Supplier.active))
+
+
 @router.get("", response_model=ApiList[SupplierOut])
 def list_suppliers(
+    t: Listing = Depends(TABLE),
     q: str | None = None,
     active: bool | None = None,
     page: int = Query(1, ge=1),
@@ -24,8 +34,9 @@ def list_suppliers(
         stmt = stmt.where(or_(Supplier.name.ilike(like), Supplier.idn.ilike(like)))
     if active is not None:
         stmt = stmt.where(Supplier.active == active)
-    total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
-    rows = db.scalars(stmt.order_by(Supplier.name, Supplier.id).offset((page - 1) * take).limit(take)).all()
+    stmt = t.where(stmt)
+    total = db.scalar(select(func.count()).select_from(stmt.with_only_columns(Supplier.id).subquery())) or 0
+    rows = db.scalars(t.order(stmt).offset((page - 1) * take).limit(take)).all()
     return ApiList(data=[SupplierOut.model_validate(s) for s in rows], total=total)
 
 

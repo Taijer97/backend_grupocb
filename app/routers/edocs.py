@@ -704,13 +704,15 @@ def _get(db: Session, doc_id: int, scope: int | None) -> EDoc:
 def list_edocs(q: str | None = None, state: str | None = Query(None, max_length=16), kind: Literal["01", "03", "07", "08"] | None = None,
                source: Literal["SISTEMA", "UNIFY"] | None = None, environment: Literal["BETA", "PRODUCCION"] | None = None, issuer_id: int | None = None, sale_id: int | None = None,
                notable: bool = Query(False, description="solo boletas y facturas a las que se les puede emitir una nota"),
-               date_from: date | None = None, date_to: date | None = None, page: int = Query(1, ge=1), take: int = Query(25, ge=1, le=250),
-               db: Session = Depends(get_db), scope: int | None = Depends(store_scope)):
+               date_from: date | None = None, date_to: date | None = None, client: str | None = Query(None, description="nombre o documento del cliente (contiene)"),
+               total_min: Decimal | None = None, total_max: Decimal | None = None,
+               sort: str | None = Query(None, pattern="^-?(date|label|client|total)$", description="Columna; con «-» delante, descendente"),
+               page: int = Query(1, ge=1), take: int = Query(25, ge=1, le=250), db: Session = Depends(get_db), scope: int | None = Depends(store_scope)):
     if not tables_ready():
         return ApiList(data=[], total=0)
     X = EDocExternal
-    # Lo de Unify no tiene estado, venta ni tienda del sistema: no entra cuando se filtra por eso
-    external = (source != "SISTEMA" and state is None and (scope is None or sale_id is not None) and environment != "BETA" and edocs_external.table_ready() and (sale_id is None or unify_match.ready()))
+    # Lo de Unify no tiene estado del sistema: no entra cuando se filtra por eso
+    external = (source != "SISTEMA" and state is None and environment != "BETA" and edocs_external.table_ready() and (sale_id is None or unify_match.ready()))
     conds, xconds = [], []
     if q and q.strip():
         term = q.strip()
@@ -738,23 +740,36 @@ def list_edocs(q: str | None = None, state: str | None = Query(None, max_length=
         xconds.append(X.issue_date >= date_from)
     if date_to:
         xconds.append(X.issue_date <= date_to)
+    if scope is not None and sale_id is None and external:
+        xconds.append(edocs_external.of_store(db, scope))
     if sale_id is not None and external:
         xconds.append(X.id.in_(select(EDocExternalLine.external_id).join(SaleDetail, SaleDetail.id == EDocExternalLine.saledetail_id)
                                .where(SaleDetail.sale_id == sale_id, EDocExternalLine.excluded.is_(False))))
+    for M, where in ((EDoc, conds), (X, xconds)):
+        where += [or_(M.client_name.ilike(f"%{w}%"), M.client_doc.like(f"%{w}%")) for w in (client or "").split()]
+        where += ([M.total >= total_min] if total_min is not None else []) + ([M.total <= total_max] if total_max is not None else [])
     if notable:
         conds += [EDoc.kind.in_((BOLETA, FACTURA)), EDoc.status.in_(edoc_notes.VALID), edoc_notes.not_voided()]
         xconds += [X.kind.in_((BOLETA, FACTURA)), edoc_notes.not_voided_external(X.id)]
+    by = (sort or "").lstrip("-")
+    keyed = lambda M: {"label": [M.series.label("key")], "client": [M.client_name.label("key")], "total": [M.total.label("key")]}.get(by, [])  # noqa: E731
     parts, total = [], 0
     if source != "UNIFY":
         total += db.scalar(select(func.count()).select_from(EDoc).where(*conds)) or 0
-        parts.append(select(literal(1).label("own"), EDoc.id.label("id"), func.date(EDoc.issued_at).label("day"), EDoc.number.label("number")).where(*conds))
+        parts.append(select(literal(1).label("own"), EDoc.id.label("id"), func.date(EDoc.issued_at).label("day"), EDoc.number.label("number"), *keyed(EDoc)).where(*conds))
     if external:
         total += db.scalar(select(func.count()).select_from(X).where(*xconds)) or 0
-        parts.append(select(literal(0).label("own"), X.id.label("id"), func.date(X.issue_date).label("day"), X.number.label("number")).where(*xconds))
+        parts.append(select(literal(0).label("own"), X.id.label("id"), func.date(X.issue_date).label("day"), X.number.label("number"), *keyed(X)).where(*xconds))
     if not parts:
         return ApiList(data=[], total=0)
     u = union_all(*parts).subquery()
-    page_ids = db.execute(select(u.c.own, u.c.id).order_by(u.c.day.desc(), u.c.own.desc(), u.c.number.desc(), u.c.id.desc())
+    order = [u.c.day, u.c.own, u.c.number, u.c.id]
+    if by == "label":
+        order = [u.c.key, u.c.number, *order]
+    elif by in ("client", "total"):
+        order = [u.c.key, *order]
+    order = [c.asc() for c in order] if sort and not sort.startswith("-") else [c.desc() for c in order]
+    page_ids = db.execute(select(u.c.own, u.c.id).order_by(*order)
                           .offset((page - 1) * take).limit(take)).all()
     out: dict[tuple[int, int], EDocRow] = {}
     if ids := [i for own, i in page_ids if own]:

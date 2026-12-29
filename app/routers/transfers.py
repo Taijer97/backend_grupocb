@@ -1,13 +1,15 @@
 import json
-from datetime import date
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, or_, select
-from sqlalchemy.orm import Session, joinedload, selectinload
+from sqlalchemy.orm import Session, aliased, defer, joinedload, selectinload
 
 from app.database import get_db
+from app.excel import plain
 from app.models import (
-    Employee, InvUnit, InvUnitHistory, InvUnitTransfer, OrgLocation, Product, StockTransference, StockTransferenceDetail,
+    Employee, InvUnit, InvUnitHistory, InvUnitIdentifier, InvUnitTransfer, OrgLocation, Product, StockTransference, StockTransferenceDetail,
     UnitTrackingTemplateLine,
 )
 from app.schemas import (
@@ -19,6 +21,7 @@ from app.store_scope import can_take_from
 
 router = APIRouter(tags=["movimientos de stock"])
 OTHER_STORE = "Esa tienda no es tuya: pide el traslado a su encargado o a un administrador."
+MAX_LISTED = 20  # productos que se nombran por movimiento en la tabla; en su ficha y en el Excel van todos
 
 
 def _labels(db: Session) -> dict[int, str]:
@@ -31,14 +34,14 @@ def _idents(u: InvUnit, labels: dict[int, str]) -> dict[str, str]:
 
 @router.get("/inv/units/available", response_model=ApiList[AvailableUnitOut])
 def available_units(
-    product_id: int, location_id: int, db: Session = Depends(get_db), user: Employee = Depends(get_current_user)
+    location_id: int, product_id: int | None = None, db: Session = Depends(get_db), user: Employee = Depends(get_current_user)
 ):
-    """Equipos con serie que están físicamente en la ubicación y no se han vendido."""
+    """Equipos con serie que están físicamente en la ubicación y no se han vendido: de un producto o de todos."""
     if not can_take_from(db, user, db.get(OrgLocation, location_id)):
         raise HTTPException(status.HTTP_403_FORBIDDEN, OTHER_STORE)
     rows = db.scalars(
         select(InvUnit)
-        .where(InvUnit.product_id == product_id, InvUnit.location_id == location_id,
+        .where(*([InvUnit.product_id == product_id] if product_id is not None else []), InvUnit.location_id == location_id,
                InvUnit.deleted_at.is_(None), InvUnit.sales_order_line_id.is_(None))
         .options(selectinload(InvUnit.identifiers))
         .order_by(InvUnit.id)
@@ -56,53 +59,169 @@ def _summary(t: StockTransference) -> dict:
     }
 
 
+T, D = StockTransference, StockTransferenceDetail
+_origin, _dest = aliased(OrgLocation), aliased(OrgLocation)
+_items = select(func.count(func.distinct(D.product_id))).where(D.transference_id == T.id).correlate(T).scalar_subquery()
+_units = select(func.coalesce(func.sum(D.quantity), 0)).where(D.transference_id == T.id).correlate(T).scalar_subquery()
+_SORT_COLS = {
+    "id": T.id, "date": T.date, "from_location_name": _origin.name, "to_location_name": _dest.name, "items": _items, "units": _units,
+    "note": T.note, "add_time": T.add_time, "add_by": T.add_by,
+}
+SORT_PATTERN = "^-?(" + "|".join(_SORT_COLS) + ")$"
+
+
+@dataclass
+class TransferFilters:
+    """Buscador y filtros de cada columna de la tabla de movimientos (texto: «contiene»; números y fechas: rango)."""
+    q: str | None = Query(None, description="Producto, código, serie, nota o ID")
+    id: int | None = Query(None, description="ID exacto")
+    location_id: int | None = Query(None, description="Origen o destino")
+    from_location_id: int | None = Query(None, description="Solo con este origen")
+    to_location_id: int | None = Query(None, description="Solo con este destino")
+    date_from: date | None = None
+    date_to: date | None = None
+    product: str | None = Query(None, description="Producto o código (contiene)")
+    items_min: int | None = None
+    items_max: int | None = None
+    units_min: int | None = None
+    units_max: int | None = None
+    note: str | None = Query(None, description="Nota (contiene)")
+    add_by: str | None = Query(None, description="Registrado por (contiene)")
+    add_from: date | None = Query(None, description="Registrado desde")
+    add_to: date | None = Query(None, description="Registrado hasta")
+
+
+def _with_product(text: str):
+    """Movimientos que llevan un producto: cada palabra en su nombre o su código, en cualquier orden."""
+    return T.id.in_(select(D.transference_id).join(Product, Product.id == D.product_id)
+                    .where(*[or_(Product.name.ilike(f"%{w}%"), Product.code.ilike(f"%{w}%")) for w in text.split()]))
+
+
+def _filtered(f: TransferFilters):
+    stmt = select(T).where(T.deleted.is_(False))
+    if q := (f.q or "").strip():
+        by_serial = (select(D.transference_id).join(InvUnitTransfer, InvUnitTransfer.inventory_transfer_line_id == D.id)
+                     .join(InvUnitIdentifier, InvUnitIdentifier.unit_id == InvUnitTransfer.unit_id).where(InvUnitIdentifier.value.ilike(f"%{q}%")))
+        conds = [T.note.ilike(f"%{q}%"), _with_product(q), T.id.in_(by_serial)]
+        if (n := q.lstrip("#")).isdecimal() and len(n) < 10:
+            conds.append(T.id == int(n))
+        stmt = stmt.where(or_(*conds))
+    if f.location_id:
+        stmt = stmt.where(or_(T.from_location_id == f.location_id, T.to_location_id == f.location_id))
+    for col, val in ((T.id, f.id), (T.from_location_id, f.from_location_id), (T.to_location_id, f.to_location_id)):
+        if val:
+            stmt = stmt.where(col == val)
+    if product := (f.product or "").strip():
+        stmt = stmt.where(_with_product(product))
+    for col, text in ((T.note, f.note), (T.add_by, f.add_by)):
+        if text and text.strip():
+            stmt = stmt.where(col.ilike(f"%{text.strip()}%"))
+    for col, lo, hi in ((T.date, f.date_from, f.date_to), (_items, f.items_min, f.items_max), (_units, f.units_min, f.units_max)):
+        if lo is not None:
+            stmt = stmt.where(col >= lo)
+        if hi is not None:
+            stmt = stmt.where(col <= hi)
+    if f.add_from:
+        stmt = stmt.where(T.add_time >= datetime.combine(f.add_from, time.min))
+    if f.add_to:
+        stmt = stmt.where(T.add_time < datetime.combine(f.add_to + timedelta(days=1), time.min))
+    return stmt
+
+
+def _ordered(stmt, sort: str | None):
+    """Orden de la tabla. Sin ``sort``: los más recientes primero."""
+    stmt = stmt.options(joinedload(T.from_location), joinedload(T.to_location), defer(T.detail_json))
+    key = (sort or "-id").lstrip("-")
+    desc = (sort or "-id").startswith("-")
+    if key == "from_location_name":
+        stmt = stmt.join(_origin, _origin.id == T.from_location_id)
+    elif key == "to_location_name":
+        stmt = stmt.join(_dest, _dest.id == T.to_location_id)
+    col = _SORT_COLS[key]
+    return stmt.order_by(col.desc() if desc else col.asc(), T.id.desc() if desc else T.id.asc())
+
+
+def _products(db: Session, ids: list[int]) -> dict[int, list]:
+    """Por movimiento: sus productos, en el orden en que se registraron, y cuántas unidades de cada uno."""
+    out: dict[int, dict[int, list]] = {}
+    for k in range(0, len(ids), 5000):
+        for tid, pid, name, n in db.execute(select(D.transference_id, D.product_id, Product.name, D.quantity).join(Product, Product.id == D.product_id)
+                                            .where(D.transference_id.in_(ids[k:k + 5000])).order_by(D.id)):
+            out.setdefault(tid, {}).setdefault(pid, [name, 0])[1] += n or 0
+    return {tid: list(p.values()) for tid, p in out.items()}
+
+
+def _rows(db: Session, transfers) -> list[TransferSummaryOut]:
+    products = _products(db, [t.id for t in transfers])
+    return [TransferSummaryOut(**_summary(t), items=len(p := products.get(t.id, [])), units=sum(n for _, n in p),
+                               products=[f"{n} × {name}" for name, n in p]) for t in transfers]
+
+
 @router.get("/transfers", response_model=ApiList[TransferSummaryOut])
 def list_transfers(
-    q: str | None = Query(None, description="Texto de la nota o producto"),
-    location_id: int | None = Query(None, description="Origen o destino"),
-    from_location_id: int | None = Query(None, description="Solo con este origen"),
-    to_location_id: int | None = Query(None, description="Solo con este destino"),
-    date_from: date | None = None,
-    date_to: date | None = None,
+    f: TransferFilters = Depends(),
+    sort: str | None = Query(None, pattern=SORT_PATTERN, description="Columna; con «-» delante, descendente"),
     page: int = Query(1, ge=1),
-    take: int = Query(25, ge=1, le=200),
+    take: int = Query(25, ge=1, le=250),
     db: Session = Depends(get_db),
     _: Employee = Depends(get_current_user),
 ):
-    stmt = select(StockTransference).where(StockTransference.deleted.is_(False))
-    if q:
-        like = f"%{q}%"
-        in_lines = (
-            select(StockTransferenceDetail.transference_id)
-            .join(Product, Product.id == StockTransferenceDetail.product_id)
-            .where(or_(Product.name.ilike(like), Product.code.ilike(like)))
-        )
-        stmt = stmt.where(or_(StockTransference.note.ilike(like), StockTransference.id.in_(in_lines)))
-    if location_id:
-        stmt = stmt.where(or_(StockTransference.from_location_id == location_id, StockTransference.to_location_id == location_id))
-    if from_location_id:
-        stmt = stmt.where(StockTransference.from_location_id == from_location_id)
-    if to_location_id:
-        stmt = stmt.where(StockTransference.to_location_id == to_location_id)
-    if date_from:
-        stmt = stmt.where(StockTransference.date >= date_from)
-    if date_to:
-        stmt = stmt.where(StockTransference.date <= date_to)
-    total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
-    rows = db.scalars(
-        stmt.options(joinedload(StockTransference.from_location), joinedload(StockTransference.to_location))
-        .order_by(StockTransference.id.desc())
-        .offset((page - 1) * take)
-        .limit(take)
-    ).all()
-    counts = {tid: (int(n or 0), int(u or 0)) for tid, n, u in db.execute(
-        select(StockTransferenceDetail.transference_id, func.count(func.distinct(StockTransferenceDetail.product_id)),
-               func.sum(StockTransferenceDetail.quantity))
-        .where(StockTransferenceDetail.transference_id.in_([t.id for t in rows]))
-        .group_by(StockTransferenceDetail.transference_id)
-    )} if rows else {}
-    return ApiList(data=[TransferSummaryOut(**_summary(t), items=counts.get(t.id, (0, 0))[0], units=counts.get(t.id, (0, 0))[1])
-                         for t in rows], total=total)
+    stmt = _filtered(f)
+    total = db.scalar(select(func.count()).select_from(stmt.with_only_columns(T.id).subquery())) or 0
+    rows = _rows(db, db.scalars(_ordered(stmt, sort).offset((page - 1) * take).limit(take)).all())
+    for r in rows:
+        r.products = r.products[:MAX_LISTED]
+    return ApiList(data=rows, total=total)
+
+
+_EXPORT_COLS = [
+    ("ID", "id", 8), ("Fecha", "date", 11), ("Origen", "from_location_name", 28), ("Destino", "to_location_name", 28), ("Productos", "products", 60),
+    ("Productos distintos", "items", 12), ("Unidades", "units", 10), ("Nota", "note", 40), ("Registro", "add_time", 17), ("Registrado por", "add_by", 28),
+]
+
+
+@router.get("/transfers/export.xlsx")
+def export_transfers(f: TransferFilters = Depends(), sort: str | None = Query(None, pattern=SORT_PATTERN), db: Session = Depends(get_db),
+                     _: Employee = Depends(get_current_user)):
+    """Exportar a Excel: todos los movimientos que cumplen los filtros, en el orden de la tabla."""
+    from io import BytesIO
+
+    from fastapi.responses import StreamingResponse
+    from openpyxl import Workbook
+    from openpyxl.cell import WriteOnlyCell
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    rows = _rows(db, db.scalars(_ordered(_filtered(f), sort)).all())
+    wb = Workbook(write_only=True)
+    ws = wb.create_sheet("Movimientos")
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:{get_column_letter(len(_EXPORT_COLS))}{len(rows) + 1}"
+    head = []
+    for i, (title, _key, width) in enumerate(_EXPORT_COLS, start=1):
+        ws.column_dimensions[get_column_letter(i)].width = width
+        cell = WriteOnlyCell(ws, value=title)
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill("solid", fgColor="08703D")
+        head.append(cell)
+    ws.append(head)
+    formats = {"date": "dd/mm/yyyy", "add_time": "dd/mm/yyyy hh:mm"}
+    for r in rows:
+        out = []
+        for _title, key, _width in _EXPORT_COLS:
+            v = getattr(r, key)
+            if key == "products":
+                v = "; ".join(v)[:32000]  # una celda de Excel no admite más de 32 767 letras
+            elif key in formats and v is not None:
+                v = WriteOnlyCell(ws, value=v.replace(tzinfo=None) if key == "add_time" else v)
+                v.number_format = formats[key]
+            out.append(v)
+        ws.append(plain(ws, out))
+    buf = BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return StreamingResponse(buf, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                             headers={"Content-Disposition": f'attachment; filename="movimientos-stock-{date.today():%Y-%m-%d}.xlsx"'})
 
 
 def _out(db: Session, transfer_id: int) -> TransferOut:

@@ -344,6 +344,7 @@ class TransferSummaryOut(BaseModel):
     add_by: str | None
     items: int = 0  # productos distintos
     units: int = 0  # unidades movidas
+    products: list[str] = []  # «2 × LAPTOP», para la tabla
 
 
 class TransferOut(TransferSummaryOut):

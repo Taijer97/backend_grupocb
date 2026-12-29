@@ -13,6 +13,7 @@ from sqlalchemy import Select, case, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.database import get_db
+from app.listing import Day, Listing, Number, Sort, Table, Text
 from app.models import (Agreement, Customer, Employee, PaymentMethod, PLoan, PLoanCustomerInfo, PLoanInstallment,
                         PLoanPayment, PLoanRestructuring)
 from app.permissions import UI
@@ -136,8 +137,11 @@ def _paid_subq():
             .where(PLoanInstallment.active.is_(True)).group_by(PLoanInstallment.loan_id).subquery())
 
 
+PAID = _paid_subq()
+
+
 def _base(q, agreement_id, record_status, loan_status, date_from, date_to) -> Select:
-    paid = _paid_subq()
+    paid = PAID
     stmt = (select(PLoan, _name().label("customer_name"), Customer.ca_modularcode, Agreement.shortname,
                    PaymentMethod.name, func.coalesce(paid.c.paid, 0), func.coalesce(paid.c.due, 0))
             .outerjoin(Customer, Customer.id == PLoan.customer_id)
@@ -173,28 +177,33 @@ def _row(r) -> PLoanRow:
                     approval_date=loan.approval_date, record_date=loan.record_date, responsible_name=loan.responsible_name)
 
 
-SORTS = {"approval_date": func.coalesce(PLoan.approval_date, PLoan.record_date), "granted_amount": PLoan.granted_amount,
-         "code": PLoan.code, "customer_name": _name(), "doc_number": PLoan.doc_number}
+_day = func.coalesce(PLoan.approval_date, PLoan.record_date)
+_paid = func.coalesce(PAID.c.paid, 0)
+LOANS = Table([_day.desc(), PLoan.id.desc()], PLoan.id, approval_date=Sort(_day), doc_number=Text(PLoan.doc_number), customer_name=Text(_name()),
+              agreement=Sort(Agreement.shortname), paymentmethod=Sort(PaymentMethod.name), code=Text(PLoan.code), granted=Number(PLoan.granted_amount),
+              monthly=Number(PLoan.monthly_installment), paid=Number(_paid), pending=Number(func.coalesce(PAID.c.due, 0) - _paid),
+              record_state=Sort(PLoan.record_status), loan_state=Sort(PLoan.loan_status), responsible=Text(PLoan.responsible_name))
 
 
 @router.get("", response_model=ApiList[PLoanRow])
 def list_loans(
+    t: Listing = Depends(LOANS),
     q: str | None = Query(None, description="DNI, código modular, nombre o código de préstamo"),
     agreement_id: int | None = None,
+    paymentmethod_id: int | None = None,
     record_status: str | None = None,
     loan_status: str | None = None,
     date_from: date | None = None,
     date_to: date | None = None,
-    sort: str = Query("-approval_date"),
     page: int = Query(1, ge=1),
     take: int = Query(25, ge=1, le=250),
     db: Session = Depends(get_db),
 ):
-    base = _base(q, agreement_id, record_status, loan_status, date_from, date_to)
+    base = t.where(_base(q, agreement_id, record_status, loan_status, date_from, date_to))
+    if paymentmethod_id:
+        base = base.where(PLoan.paymentmethod_id == paymentmethod_id)
     total = db.scalar(select(func.count()).select_from(base.with_only_columns(PLoan.id).subquery())) or 0
-    col = SORTS.get(sort.lstrip("-"), SORTS["approval_date"])
-    rows = db.execute(base.order_by(col.desc() if sort.startswith("-") else col.asc(), PLoan.id.desc())
-                      .offset((page - 1) * take).limit(take)).all()
+    rows = db.execute(t.order(base).offset((page - 1) * take).limit(take)).all()
     return ApiList(data=[_row(r) for r in rows], total=total)
 
 
@@ -215,9 +224,14 @@ def summary(db: Session = Depends(get_db)):
                                       "synced_at": last}}
 
 
+PAYMENTS = Table([PLoanPayment.record_date.desc(), PLoanPayment.id.desc()], PLoanPayment.id, date=Day(PLoanPayment.record_date), doc_number=Text(PLoan.doc_number),
+                 customer_name=Text(_name()), agreement=Sort(Agreement.shortname), loan_code=Text(PLoanPayment.loan_code), receipt=Text(PLoanPayment.receipt_number),
+                 paymentmethod=Sort(PaymentMethod.name), amount=Number(PLoanPayment.amount), state=Sort(PLoanPayment.status), responsible=Text(PLoanPayment.responsible_name))
+
+
 @router.get("/payments", response_model=ApiList[PLoanPaymentOut])
-def list_payments(q: str | None = None, date_from: date | None = None, date_to: date | None = None,
-                  page: int = Query(1, ge=1), take: int = Query(25, ge=1, le=250), db: Session = Depends(get_db)):
+def list_payments(t: Listing = Depends(PAYMENTS), q: str | None = None, agreement_id: int | None = None, paymentmethod_id: int | None = None,
+                  payment_status: str | None = Query(None, max_length=30), page: int = Query(1, ge=1), take: int = Query(25, ge=1, le=250), db: Session = Depends(get_db)):
     stmt = (select(PLoanPayment, PLoan.doc_number, _name(), Agreement.shortname, PaymentMethod.name)
             .outerjoin(PLoan, PLoan.id == PLoanPayment.loan_id)
             .outerjoin(Customer, Customer.id == PLoan.customer_id)
@@ -228,13 +242,12 @@ def list_payments(q: str | None = None, date_from: date | None = None, date_to: 
         like = f"%{q.strip()}%"
         stmt = stmt.where(or_(PLoan.doc_number.like(like), PLoanPayment.loan_code.like(like), _name().like(like),
                               PLoanPayment.receipt_number.like(like)))
-    if date_from:
-        stmt = stmt.where(PLoanPayment.record_date >= date_from)
-    if date_to:
-        stmt = stmt.where(func.date(PLoanPayment.record_date) <= date_to)
+    for col, value in ((PLoan.agreement_id, agreement_id), (PLoanPayment.paymentmethod_id, paymentmethod_id), (PLoanPayment.status, payment_status)):
+        if value:
+            stmt = stmt.where(col == value)
+    stmt = t.where(stmt)
     total = db.scalar(select(func.count()).select_from(stmt.with_only_columns(PLoanPayment.id).subquery())) or 0
-    rows = db.execute(stmt.order_by(PLoanPayment.record_date.desc(), PLoanPayment.id.desc())
-                      .offset((page - 1) * take).limit(take)).all()
+    rows = db.execute(t.order(stmt).offset((page - 1) * take).limit(take)).all()
     return ApiList(total=total, data=[_payment(p, dni, name, agr, pm) for p, dni, name, agr, pm in rows])
 
 
@@ -269,7 +282,9 @@ def get_loan(loan_id: int, db: Session = Depends(get_db)):
     return ApiResponse(data=PLoanDetail(
         **_row(r).model_dump(), requested_amount=loan.requested_amount, interest_rate=loan.interest_rate,
         interest_type=loan.interest_type,
-        interest_total=sum((i.interest_amount for i in insts if i.active), ZERO) if insts else max(loan.total_amount - loan.granted_amount, ZERO),
+        # con cuotas aplazadas la suma repetiría el interés: la cuota nueva lo lleva otra vez
+        interest_total=sum((i.interest_amount for i in insts if i.active), ZERO)
+        if insts and not any(i.status in MOVED for i in insts) else max(loan.total_amount - loan.granted_amount, ZERO),
         tcea=loan.tcea, grace_period=loan.grace_period, payment_day=loan.payment_day, currency=loan.currency,
         deposit_bank=loan.deposit_bank, deposit_account=loan.deposit_account, observation=loan.observation,
         is_refinanced=loan.is_refinanced, approver_name=loan.approver_name,

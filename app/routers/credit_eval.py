@@ -11,14 +11,16 @@ from decimal import ROUND_HALF_UP, ROUND_UP, Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import or_, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.orm import Session, defer, selectinload
 
+from app import audit
 from app.database import get_db
-from app.models import Credit, CreditEvaluation, Customer, Employee
+from app.models import Credit, CreditEvaluation, Customer, Employee, Workcenter
+from app.permissions import UI, user_perms
 from app.schemas import ApiList, ApiResponse
 from app.security import get_current_user
-from app.services import boleta as B
+from app.services import boleta as B, member_profile
 from app.store_scope import can_see_all
 
 router = APIRouter(tags=["evaluación crediticia"])
@@ -43,6 +45,7 @@ class OpenCredit(BaseModel):
     debt: Decimal
     installment_amount: Decimal | None
     next_installment_date: date | None
+    progress: member_profile.CreditProgress | None = None  # solo en la ficha del socio
 
 
 class EvalRow(BaseModel):
@@ -61,6 +64,7 @@ class EvalRow(BaseModel):
 class EvalListRow(EvalRow):
     dni: str
     customer_name: str
+    can_delete: bool = False
 
 
 class CustomerEval(BaseModel):
@@ -70,6 +74,8 @@ class CustomerEval(BaseModel):
     system_quota: Decimal  # suma de cuotas mensuales de sus créditos con saldo
     total_debt: Decimal
     history: list[EvalRow]
+    record: member_profile.CreditRecord | None = None
+    loans: list[member_profile.LoanBrief] = []  # préstamos personales con saldo: no entran en system_quota
 
 
 def _open_credits(db: Session, customer_id: int) -> list[OpenCredit]:
@@ -90,20 +96,23 @@ def _history(db: Session, dni: str) -> list[EvalRow]:
 def customer(dni: str, db: Session = Depends(get_db), _: Employee = Depends(get_current_user)):
     dni = _dni(dni)
     c = db.scalars(select(Customer).where(Customer.dni == dni)
-                   .options(selectinload(Customer.agreement), selectinload(Customer.workcenter))
+                   .options(selectinload(Customer.agreement), selectinload(Customer.ubigeo),
+                            selectinload(Customer.workcenter).selectinload(Workcenter.ubigeo))
                    .order_by(Customer.is_customer.desc(), Customer.id.desc()).limit(1)).first()
     credits = _open_credits(db, c.id) if c else []
-    info = None
+    info, record, loans = None, None, []
     if c:
-        info = dict(id=c.id, name=c.fullname1 or f"{c.lastpatname} {c.lastmatname} {c.firstname}".strip(),
-                    agreement=c.agreement.shortname if c.agreement else None,
-                    workcenter=c.workcenter.name if c.workcenter else None, appointment=c.cw_appointment,
-                    income=c.ca_income, net_income=c.ca_netincome, credit_limit=c.ca_creditlimit,
-                    phone=c.phonemobile or c.phone)
+        today = date.today()
+        info = member_profile.person(c, today)
+        record, progress = member_profile.record_and_progress(db, c.id, [x.id for x in credits], today)
+        loans = member_profile.loans(db, c.id, today)
+        for x in credits:
+            x.progress = progress.get(x.id)
     return ApiResponse(data=CustomerEval(
         dni=dni, customer=info, credits=credits,
         system_quota=sum((x.installment_amount or Decimal(0) for x in credits), Decimal("0.00")),
-        total_debt=sum((x.debt for x in credits), Decimal("0.00")), history=_history(db, dni)))
+        total_debt=sum((x.debt for x in credits), Decimal("0.00")), history=_history(db, dni),
+        record=record, loans=loans))
 
 
 # ---------------------------------------------------------------- lectura de la boleta por QR
@@ -295,5 +304,28 @@ def list_all(q: str = Query("", max_length=60), limit: int = Query(20, ge=1, le=
     for word in q.split():
         stmt = stmt.where(or_(CreditEvaluation.dni.startswith(word, autoescape=True),
                               CreditEvaluation.customer_name.icontains(word, autoescape=True)))
-    rows = [EvalListRow.model_validate(r, from_attributes=True) for r in db.scalars(stmt).all()]
+    any_ = _deletes_any(db, user)
+    rows = [EvalListRow.model_validate(r, from_attributes=True).model_copy(update={"can_delete": any_ or r.add_by_id == user.id})
+            for r in db.scalars(stmt).all()]
     return ApiList(data=rows, total=len(rows))
+
+
+def _deletes_any(db: Session, user: Employee) -> bool:
+    """Cada quien elimina las suyas. Las de otros: solo quien ve todas las tiendas y puede eliminar en Créditos."""
+    p = user_perms(db, user.id)
+    return p.is_admin or (can_see_all(db, user) and "delete" in p.screens.get(UI["creditos"], set()))
+
+
+@router.delete("/credit-evaluations/{evaluation_id}", response_model=ApiResponse[None])
+def delete_one(evaluation_id: int, db: Session = Depends(get_db), user: Employee = Depends(get_current_user)):
+    r = db.scalar(select(CreditEvaluation).options(defer(CreditEvaluation.boleta_json)).where(CreditEvaluation.id == evaluation_id))
+    if r is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "La evaluación ya no existe: quizá otra persona la eliminó")
+    if r.add_by_id != user.id and not _deletes_any(db, user):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Solo puedes eliminar las evaluaciones que hiciste tú")
+    # En Auditoría queda de quién era y qué salió, sin la boleta
+    audit.note("credit_evaluation", r.id, {"evaluación": [
+        f"{r.customer_name or 'Sin nombre'} · DNI {r.dni} · {r.period} · {r.status} · la hizo {r.add_by} el {r.add_time:%d/%m/%Y %H:%M}", None]})
+    db.execute(delete(CreditEvaluation).where(CreditEvaluation.id == r.id).execution_options(synchronize_session=False))
+    db.commit()
+    return ApiResponse(data=None)

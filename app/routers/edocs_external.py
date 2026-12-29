@@ -19,12 +19,12 @@ from types import SimpleNamespace
 import segno
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from pydantic import BaseModel
-from sqlalchemy import delete, func, insert, inspect, select, update
+from sqlalchemy import and_, delete, func, insert, inspect, or_, select, update
 from sqlalchemy.orm import Session, joinedload
 
 from app import audit
 from app.database import engine, get_db
-from app.models import EDocExternal, EDocExternalLine, EDocIssuer, EDocNote, Employee, Sale, SaleDetail
+from app.models import EDocExternal, EDocExternalLine, EDocIssuer, EDocNote, Employee, Sale, SaleDetail, Store
 from app.realtime import realtime
 from app.routers.credits import voucher
 from app.schemas import ApiResponse
@@ -338,6 +338,22 @@ def match(db: Session = Depends(get_db), user: Employee = Depends(get_current_us
     return ApiResponse(data=out)
 
 
+def _points_of(db: Session, store_id: int) -> list[str]:
+    """Sedes de Unify («PUCALLPA») que corresponden a la tienda («TIENDA C&B-PUCALLPA»)."""
+    store = (db.scalar(select(Store.name).where(Store.id == store_id)) or "").upper()
+    return [p for p in db.scalars(select(X.point).where(X.point.is_not(None)).distinct()) if p.strip() and p.strip().upper() in store]
+
+
+def of_store(db: Session, store_id: int):
+    """Condición: los importados de una tienda. Son los de sus ventas y, si no tienen venta, los emitidos en su sede."""
+    here = X.point.in_(_points_of(db, store_id))
+    if not unify_match.ready():
+        return here
+    sold = (select(L.external_id).join(SaleDetail, SaleDetail.id == L.saledetail_id).join(Sale, Sale.id == SaleDetail.sale_id)
+            .where(L.excluded.is_(False), Sale.deleted.is_(False)))
+    return or_(X.id.in_(sold.where(Sale.store_id == store_id)), and_(here, X.id.not_in(sold)))
+
+
 def _get(db: Session, external_id: int, scope: int | None) -> ExternalOut:
     d = db.scalar(select(X).where(X.id == external_id).options(joinedload(X.issuer))) if table_ready() else None
     sales: dict[int, SaleLinkOut] = {}
@@ -353,8 +369,8 @@ def _get(db: Session, external_id: int, scope: int | None) -> ExternalOut:
                                                         date=sale.date, items=[], by_serial=False))
             row.items.append(name or "—")
             row.by_serial |= rule == unify_match.SERIAL
-    # Quien trabaja con una sola tienda lo ve desde el contrato, que sí puede abrir
-    if d is None or scope is not None and not sales:
+    # Con una sola tienda: los que tienen venta (también se abren desde el contrato) y los emitidos en su sede
+    if d is None or scope is not None and not sales and d.point not in _points_of(db, scope):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Comprobante no encontrado")
     # El QR lleva los datos del comprobante; el valor resumen queda vacío porque el Excel no lo trae
     view = SimpleNamespace(**{k: getattr(d, k) for k in ("issuer", "kind", "series", "number", "igv", "total", "client_doc_type", "client_doc")}, issued_at=d.issue_date, digest="")

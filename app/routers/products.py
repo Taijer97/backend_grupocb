@@ -3,13 +3,17 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.database import get_db
+from app.listing import Day, Listing, Sort, Table, Text
 from app.models import Category, CombinationGroup, Manufacturer, Product, Stock
 from app.schemas import ApiList, ApiResponse, ProductIn, ProductOut
 from app.security import get_current_user
 
 router = APIRouter(prefix="/products", tags=["productos"], dependencies=[Depends(get_current_user)])
 
-SORTABLE = {"name": Product.name, "code": Product.code, "upd_time": Product.upd_time}
+TABLE = Table([Product.name, Product.id], Product.id, code=Text(Product.code), name=Text(Product.name), model=Text(Product.model),
+              category=Sort(select(Category.name).where(Category.id == Product.category_id).correlate(Product).scalar_subquery()),
+              manufacturer=Sort(select(Manufacturer.name).where(Manufacturer.id == Product.manufacturer_id).correlate(Product).scalar_subquery()),
+              tracking=Sort(Product.tracking_type), state=Sort(Product.active), upd_time=Day(Product.upd_time))
 
 
 def _out(p: Product) -> ProductOut:
@@ -23,6 +27,7 @@ def _out(p: Product) -> ProductOut:
 
 @router.get("", response_model=ApiList[ProductOut])
 def list_products(
+    t: Listing = Depends(TABLE),
     q: str | None = None,
     category_id: int | None = None,
     manufacturer_id: int | None = None,
@@ -30,9 +35,8 @@ def list_products(
     in_stock_at: int | None = Query(None, description="Solo productos con stock > 0 en esta ubicación; sin los conceptos "
                                                          "de «OTROS CONCEPTOS» (DEUDA, OTROS)"),
     page: int = Query(1, ge=1),
-    take: int = Query(25, ge=1, le=200),
-    sort: str = "name",
-    dir: str = Query("asc", pattern="^(asc|desc)$"),
+    take: int = Query(25, ge=1, le=250),
+    tracking_type: str | None = Query(None, pattern="^(NONE|UNIT)$", description="UNIT: lleva control por serie"),
     db: Session = Depends(get_db),
 ):
     stmt = select(Product).where(Product.deleted.is_(False))
@@ -45,6 +49,9 @@ def list_products(
         stmt = stmt.where(Product.manufacturer_id == manufacturer_id)
     if active is not None:
         stmt = stmt.where(Product.active == active)
+    if tracking_type:
+        stmt = stmt.where(Product.tracking_type == tracking_type)
+    stmt = t.where(stmt)
     qty = None
     if in_stock_at is not None:
         from app.routers.contracts import CONCEPTS_CATEGORY
@@ -53,10 +60,8 @@ def list_products(
         concepts = select(Category.id).where(Category.name == CONCEPTS_CATEGORY).scalar_subquery()
         stmt = stmt.where(qty > 0, or_(Product.category_id.is_(None), Product.category_id != concepts))
 
-    total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
-    col = SORTABLE.get(sort, Product.name)
-    stmt = stmt.options(joinedload(Product.category), joinedload(Product.manufacturer)) \
-        .order_by(col.desc() if dir == "desc" else col.asc(), Product.id).offset((page - 1) * take).limit(take)
+    total = db.scalar(select(func.count()).select_from(stmt.with_only_columns(Product.id).subquery())) or 0
+    stmt = t.order(stmt.options(joinedload(Product.category), joinedload(Product.manufacturer))).offset((page - 1) * take).limit(take)
     if qty is None:
         return ApiList(data=[_out(p) for p in db.scalars(stmt).unique()], total=total)
     rows = db.execute(stmt.add_columns(qty)).unique().all()

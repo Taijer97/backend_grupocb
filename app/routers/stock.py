@@ -5,6 +5,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.database import get_db
+from app.listing import Listing, Number, Table, Text
 from app.models import Employee, InvUnit, InvUnitIdentifier, OrgLocation, Product, Stock
 from app.schemas import ApiList
 from app.security import get_current_user
@@ -27,8 +28,13 @@ class StockRow(BaseModel):
     serials: list[str] = []  # series/IMEI que coinciden con la búsqueda «serial»
 
 
+TABLE = Table([OrgLocation.name, Product.name, Stock.id], Stock.id, location=Text(OrgLocation.name), code=Text(Product.code), product=Text(Product.name),
+              quantity=Number(Stock.quantity), cost=Number(Stock.cost), price=Number(Stock.price))
+
+
 @router.get("", response_model=ApiList[StockRow])
 def list_stock(
+    t: Listing = Depends(TABLE),
     q: str | None = None,
     serial: str | None = Query(None, min_length=3, max_length=64, description="Serie o IMEI (en existencia, sin vender)"),
     location_id: int | None = None,
@@ -74,8 +80,9 @@ def list_stock(
         stmt = stmt.where(Stock.product_id == product_id)
     if only_available:
         stmt = stmt.where(Stock.quantity > 0)
-    total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
-    rows = db.execute(stmt.order_by(OrgLocation.name, Product.name).offset((page - 1) * take).limit(take)).all()
+    stmt = t.where(stmt)
+    total = db.scalar(select(func.count()).select_from(stmt.with_only_columns(Stock.id).subquery())) or 0
+    rows = db.execute(t.order(stmt).offset((page - 1) * take).limit(take)).all()
     data = [
         StockRow(
             id=s.id, location_id=l.id, location_name=l.name, product_id=p.id, product_code=p.code, product_name=p.name,

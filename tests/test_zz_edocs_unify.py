@@ -253,3 +253,39 @@ def test_match_with_contracts(client, auth, issuers, contracts):
     assert client.get("/api/edocs/external", headers=auth).json()["data"]["linked"] == 3
     client.delete(f"/api/edocs/external/issuer/{one}", headers=auth)
     assert credit(c2)["emission"] == "SIN_EMITIR" and counts() == start
+
+
+def test_each_store_sees_its_own(client, auth, issuers, contracts):
+    """Con una tienda elegida: los de sus ventas y, sin venta, los emitidos en su sede."""
+    from app.models import Store
+
+    (_, s1, _), *_ = contracts
+    with SessionLocal() as db:
+        first = db.get(Sale, s1).store_id
+        base = db.get(Store, first)
+        other = Store(**{a.key: getattr(base, a.key) for a in Store.__mapper__.column_attrs if a.key not in ("id", "name")}, name="TIENDA DE PUCALLPA")
+        db.add(other)
+        db.commit()
+        other = other.id
+    try:
+        rows = [HEAD, _r(1, "71000001", 1500.0, "05/12/2026"), _r(2, "79999999", 33.0, "05/12/2026"), _r(3, "79999999", 34.0, "05/12/2026", point="LIMA")]
+        assert _send(client, auth, issuers[0], _xls(rows)).json()["data"]["linked"] == 1  # las tres primeras salieron en Pucallpa, menos la de Lima
+
+        def seen(store):
+            assert client.put("/api/auth/store", headers=auth, json={"store_id": store}).status_code == 200
+            data = client.get("/api/edocs", headers=auth, params={"source": "UNIFY"}).json()
+            assert data["total"] == len(data["data"])
+            return {x["label"]: client.get(f"/api/edocs/external/{x['id']}", headers=auth).status_code for x in data["data"]}
+
+        assert seen(first) == {"B001-000001": 200}  # se vendió en esta tienda, aunque salió en otra sede
+        assert seen(other) == {"B001-000002": 200}
+        assert len(seen(None)) == 3
+        with SessionLocal() as db:
+            lima = db.query(EDocExternal.id).filter_by(point="LIMA").scalar()
+        seen(other)
+        assert client.get(f"/api/edocs/external/{lima}", headers=auth).status_code == 404
+    finally:
+        client.put("/api/auth/store", headers=auth, json={"store_id": None})
+        with SessionLocal() as db:
+            db.query(Store).filter(Store.id == other).delete()
+            db.commit()

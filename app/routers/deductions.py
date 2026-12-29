@@ -28,6 +28,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.database import get_db
 from app.excel import plain
+from app.listing import Listing, Number, Sort, Table
 from app.models import (Agreement, Credit, CreditUnion, Customer, DeductionBatch, Employee, Installment, PaymentMethod,
                         PLoan, PLoanInstallment)
 from app.routers.credits import voucher
@@ -156,29 +157,40 @@ def _open(b: DeductionBatch) -> None:
         raise HTTPException(status.HTTP_409_CONFLICT, "El periodo está cerrado: ya no se puede modificar")
 
 
+_B = DeductionBatch
+BATCHES = Table([_B.year.desc(), _B.month.desc(), _B.id.desc()], _B.id, period=Sort(_B.year * 100 + _B.month),
+                agreement=Sort(select(Agreement.shortname).where(Agreement.id == _B.agreement_id).correlate(_B).scalar_subquery()),
+                paymentmethod=Sort(select(PaymentMethod.name).where(PaymentMethod.id == _B.paymentmethod_id).correlate(_B).scalar_subquery()),
+                credit_amount=Number(_B.credit_amount), loan_amount=Number(_B.loan_amount), total_amount=Number(_B.total_amount), state=Sort(_B.closed))
+
+
 @router.get("", response_model=ApiList[DeductionBatchOut])
 def list_batches(
+    t: Listing = Depends(BATCHES),
     year: int | None = None,
+    month: int | None = Query(None, ge=1, le=12),
     agreement_id: int | None = None,
     paymentmethod_id: int | None = None,
     closed: bool | None = None,
     page: int = Query(1, ge=1),
-    take: int = Query(25, ge=1, le=200),
+    take: int = Query(25, ge=1, le=250),
     db: Session = Depends(get_db),
     _: Employee = Depends(get_current_user),
 ):
     stmt = select(DeductionBatch).where(DeductionBatch.deleted_at.is_(None))
     if year:
         stmt = stmt.where(DeductionBatch.year == year)
+    if month:
+        stmt = stmt.where(DeductionBatch.month == month)
     if agreement_id:
         stmt = stmt.where(DeductionBatch.agreement_id == agreement_id)
     if paymentmethod_id:
         stmt = stmt.where(DeductionBatch.paymentmethod_id == paymentmethod_id)
     if closed is not None:
         stmt = stmt.where(DeductionBatch.closed.is_(closed))
+    stmt = t.where(stmt)
     total = db.scalar(select(func.count()).select_from(stmt.subquery()))
-    rows = db.scalars(stmt.options(joinedload(DeductionBatch.agreement), joinedload(DeductionBatch.paymentmethod))
-                      .order_by(DeductionBatch.year.desc(), DeductionBatch.month.desc(), DeductionBatch.id.desc())
+    rows = db.scalars(t.order(stmt.options(joinedload(DeductionBatch.agreement), joinedload(DeductionBatch.paymentmethod)))
                       .offset((page - 1) * take).limit(take)).all()
     return ApiList(data=[_out(b) for b in rows], total=total)
 

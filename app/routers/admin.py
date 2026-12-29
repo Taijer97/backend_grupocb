@@ -12,10 +12,11 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, aliased
 
 from app.database import get_db, parallel
+from app.listing import Day, Listing, Number, Sort, Table, Text
 from app.models import (
     Access, Agreement, Buy, Credit, CreditAudit, DeletionRequest, Employee, Permission, Profile, Sale, Store, Supplier, UserInterface,
 )
-from app.permissions import ACTIONS, ADMIN_ROLE, DEV_ROLE, DEV_SCREENS, FULL_ROLES, UserPerms, user_perms
+from app.permissions import ACTIONS, ADMIN_ROLE, DEV_ROLE, DEV_SCREENS, FULL_ROLES, HIDDEN_SCREENS, MODULE_ROWS, SCREEN_NAMES, SCREEN_PARENTS, UserPerms, user_perms
 from app.schemas import ApiList, ApiResponse
 from app.security import MIN_PASSWORD, easy_password, get_current_user, hash_password
 from app.realtime import realtime
@@ -398,6 +399,7 @@ class ScreenOut(BaseModel):
     parent_id: int | None
     name: str
     position: int
+    own_row: str | None = None  # solo en los módulos que se controlan enteros: qué abarca
 
 
 class PermRow(BaseModel):
@@ -484,9 +486,9 @@ def delete_role(role_id: int, db: Session = Depends(get_db)):
 @router.get("/screens", response_model=ApiList[ScreenOut])
 def list_screens(db: Session = Depends(get_db)):
     rows = db.scalars(select(UserInterface).where(UserInterface.active.is_not(False), UserInterface.parent_id.is_not(None),
-                                                   UserInterface.id.not_in(DEV_SCREENS))  # solo del rol Desarrollador
+                                                   UserInterface.id.not_in((*DEV_SCREENS, *HIDDEN_SCREENS)))  # las primeras, solo del rol Desarrollador
                       .order_by(UserInterface.position, UserInterface.id)).all()
-    data = [ScreenOut(id=u.id, parent_id=u.parent_id, name=u.name, position=u.position) for u in rows]
+    data = [ScreenOut(id=u.id, parent_id=SCREEN_PARENTS.get(u.id, u.parent_id), name=SCREEN_NAMES.get(u.id, u.name), position=u.position, own_row=MODULE_ROWS.get(u.id)) for u in rows]
     return ApiList(data=data, total=len(data))
 
 
@@ -630,8 +632,18 @@ def _doc(series: int | None, num: int | None) -> str:
 @router.get("/deleted", response_model=ApiList[DeletedRow])
 def deleted_records(
     kind: str = Query("all", pattern="^(all|credit|sale|buy)$"),
+    q: str | None = Query(None, description="Documento, cliente o proveedor, quién lo eliminó o motivo"),
+    party: str | None = Query(None, description="Cliente o proveedor (contiene)"),
+    by: str | None = Query(None, description="Eliminado por (contiene)"),
+    date_from: date_ | None = None,
+    date_to: date_ | None = None,
+    at_from: date_ | None = Query(None, description="Eliminado desde"),
+    at_to: date_ | None = Query(None, description="Eliminado hasta"),
+    amount_min: Decimal | None = None,
+    amount_max: Decimal | None = None,
+    sort: str = Query("-at", pattern="^-?(kind|document|date|party|amount|by|at)$"),
+    page: int = Query(1, ge=1),
     take: int = Query(50, ge=1, le=500),
-    skip: int = Query(0, ge=0),
     db: Session = Depends(get_db),
 ):
     # Créditos, ventas y compras se leen A LA VEZ (ver database.parallel), solo con las columnas que se muestran.
@@ -667,8 +679,14 @@ def deleted_records(
 
     jobs = [j for k, j in (("credit", credits), ("sale", sales), ("buy", buys)) if kind in ("all", k)]
     rows: list[DeletedRow] = [r for part in parallel(db, *jobs) for r in part]
-    rows.sort(key=lambda r: (r.at or datetime.min), reverse=True)
-    return ApiList(data=rows[skip:skip + take], total=len(rows))
+    has = lambda text, *values: all(any(w in (v or "").lower() for v in values) for w in (text or "").lower().split())  # noqa: E731
+    inside = lambda v, lo, hi: (lo is None or v is not None and v >= lo) and (hi is None or v is not None and v <= hi)  # noqa: E731
+    rows = [r for r in rows if has(q, r.document, r.party, r.by, r.reason) and has(party, r.party) and has(by, r.by) and inside(r.date, date_from, date_to)
+            and inside(r.at and r.at.date(), at_from, at_to) and inside(r.amount, amount_min, amount_max)]
+    key, empty = sort.lstrip("-"), {"at": datetime.min, "date": date_.min, "amount": Decimal(0)}
+    value = lambda r: v.lower() if isinstance(v := getattr(r, key), str) else v if v is not None else empty.get(key, "")  # noqa: E731
+    rows.sort(key=lambda r: (value(r), r.id), reverse=sort.startswith("-"))
+    return ApiList(data=rows[(page - 1) * take:page * take], total=len(rows))
 
 
 # ---------- solicitudes de eliminación (aprobar / rechazar) ----------
@@ -676,12 +694,19 @@ class DecisionIn(BaseModel):
     note: str | None = Field(None, max_length=500)
 
 
+_Q = DeletionRequest
+REQUESTS = Table([], _Q.id, kind=Sort(_Q.entity_type), document=Text(_Q.document), party=Text(_Q.party), amount=Number(_Q.amount), requested_by=Text(_Q.requested_by_name),
+                 requested=Day(_Q.requested_at), reason=Text(_Q.reason), state=Sort(_Q.status), decided_by=Text(_Q.decided_by_name), decided=Day(_Q.decided_at))
+
+
 @router.get("/deletion-requests", response_model=ApiList[DeletionRequestOut])
 def deletion_requests(
+    t: Listing = Depends(REQUESTS),
+    q: str | None = Query(None, description="Documento, socio o proveedor, o motivo"),
     status_: str = Query("PENDING", alias="status", pattern="^(PENDING|APPROVED|REJECTED|DONE|all)$"),
     kind: str = Query("all", pattern="^(all|credit|buy|ploan)$"),
+    page: int = Query(1, ge=1),
     take: int = Query(100, ge=1, le=500),
-    skip: int = Query(0, ge=0),
     db: Session = Depends(get_db),
 ):
     """PENDING: por decidir. DONE: historial (aprobadas y rechazadas)."""
@@ -692,9 +717,15 @@ def deletion_requests(
         stmt = stmt.where(DeletionRequest.status == status_)
     if kind != "all":
         stmt = stmt.where(DeletionRequest.entity_type == kind)
+    for w in (q or "").split():
+        stmt = stmt.where(or_(*[c.ilike(f"%{w}%") for c in (_Q.document, _Q.party, _Q.reason, _Q.requested_by_name)]))
+    stmt = t.where(stmt)
     total = db.scalar(select(func.count()).select_from(stmt.subquery()))
-    order = DeletionRequest.requested_at.asc() if status_ == "PENDING" else func.coalesce(DeletionRequest.decided_at, DeletionRequest.requested_at).desc()
-    rows = db.scalars(stmt.order_by(order, DeletionRequest.id.desc()).offset(skip).limit(take)).all()
+    if t.values["sort"]:
+        stmt = t.order(stmt)
+    else:  # por decidir: la que más espera primero; historial: lo último que se decidió
+        stmt = stmt.order_by(_Q.requested_at.asc() if status_ == "PENDING" else func.coalesce(_Q.decided_at, _Q.requested_at).desc(), _Q.id.desc())
+    rows = db.scalars(stmt.offset((page - 1) * take).limit(take)).all()
     return ApiList(data=[deletion_out(r) for r in rows], total=total)
 
 

@@ -21,6 +21,7 @@ from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.database import SessionLocal, get_db
+from app.listing import Listing, Number, Sort, Table, Text
 from app.models import Employee, Expense, ExpenseCategory, ExpensePeriod, Store
 from app.permissions import ADMIN_SCREENS, user_perms
 from app.petty_cash import CAJA, REEMBOLSO, check_balance, get_box, mode_for
@@ -198,8 +199,14 @@ def _base(store_id, category_id, date_from, date_to, q, voided: bool | None, mod
     return stmt
 
 
+EXPENSES = Table([Expense.date.desc(), Expense.id.desc()], Expense.id, date=Sort(Expense.date), description=Text(Expense.description), store=Sort(Store.name),
+                 category=Sort(ExpenseCategory.name), voucher=Text(Expense.voucher_number), payee=Text(Expense.payee), amount=Number(Expense.amount),
+                 add_by=Text(Expense.add_by))
+
+
 @router.get("/expenses", response_model=ExpenseList)
 def list_expenses(
+    t: Listing = Depends(EXPENSES),
     store_id: int | None = None,
     category_id: int | None = None,
     date_from: date | None = None,
@@ -207,6 +214,7 @@ def list_expenses(
     q: str | None = None,
     voided: bool | None = Query(False, description="False: vigentes (por defecto); True: anulados; sin valor: todos"),
     mode: Mode | None = None,
+    voucher_type: VoucherType | None = None,
     page: int = Query(1, ge=1),
     take: int = Query(50, ge=1, le=500),
     scope: int | None = Depends(store_scope),
@@ -214,12 +222,14 @@ def list_expenses(
     _: Employee = Depends(get_current_user),
 ):
     store_id = scoped(store_id, scope)
-    base = _base(store_id, category_id, date_from, date_to, q, voided, mode)
+    base = t.where(_base(store_id, category_id, date_from, date_to, q, voided, mode))
+    if voucher_type:
+        base = base.where(Expense.voucher_type == voucher_type)
     sub = base.with_only_columns(Expense.id, Expense.amount, Expense.voided).subquery()
     # el total suma solo los vigentes (aunque se muestren también los anulados)
     total, amount = db.execute(select(func.count(), func.coalesce(func.sum(
         case((sub.c.voided.is_(False), sub.c.amount), else_=0)), 0)).select_from(sub)).one()
-    rows = db.execute(base.order_by(Expense.date.desc(), Expense.id.desc()).offset((page - 1) * take).limit(take)).all()
+    rows = db.execute(t.order(base).offset((page - 1) * take).limit(take)).all()
     return ExpenseList(data=[_out(e, s, c) for e, s, c in rows], total=total, amount=Decimal(amount))
 
 
