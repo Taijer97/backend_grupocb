@@ -259,7 +259,7 @@ SCREENS = [
     (39, 22, "Generar Planillas"), (24, 22, "Procesar pagos"), (23, 22, "Rep. créditos por cobrar"),
     (35, 28, "Stock > Almacenes"), (36, 28, "Stock > Tiendas"), (38, 28, "Monitoreo"),
     (18, 1, "Emisión electrónica"), (19, 18, "Boleta"), (41, 18, "Factura"), (43, 18, "Comprobantes"), (51, 18, "Configuración de emisión"),
-    (61, 1, "Gastos de oficina"),
+    (61, 1, "Gastos de oficina"), (65, 1, "Análisis"),
     (62, 1, "Desarrollador"), (63, 62, "Estado de apartados"), (64, 62, "Auditoría"),
 ]
 
@@ -275,7 +275,7 @@ def seed_roles(db) -> None:
     db.add_all([Profile(id=1, name="Administrador"), Profile(id=12, name="Desarrollador"), Profile(id=5, name="Vendedor de campo")])
     db.flush()
     # Vendedor: ve créditos y ventas, y registra contratos y ventas
-    for ui, add in ((12, False), (14, False), (13, False), (33, True), (31, True), (32, True), (15, False), (16, False)):
+    for ui, add in ((12, False), (14, False), (13, False), (65, False), (33, True), (31, True), (32, True), (15, False), (16, False)):
         db.add(Permission(profile_id=5, ui_id=ui, view=True, add=add, edit=False, delete=False))
     admin = db.scalar(select(Employee).where(Employee.nickname == settings.seed_admin_username))
     db.add(Access(employee_id=admin.id, store_id=1, profile_id=1, is_default=True, active=True))

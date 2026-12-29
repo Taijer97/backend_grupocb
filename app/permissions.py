@@ -30,7 +30,7 @@ ACTION_LABEL = {"view": "ver", "add": "agregar", "edit": "editar", "delete": "el
 UI = {
     "categorias": 4, "productos": 5, "fabricantes": 7,
     "compras": 9, "stock_compras": 10, "proveedores": 11, "movimientos": 37,
-    "ventas": 13, "creditos": 14, "contrato": 33, "venta_boleta": 31, "venta_factura": 32,
+    "analisis": 65, "ventas": 13, "creditos": 14, "contrato": 33, "venta_boleta": 31, "venta_factura": 32,
     "docentes": 16, "instituciones": 17,
     "registros_eliminados": 30, "importar": 40, "menu_inicio": 2, "comisiones": 60, "gastos": 61, "usuarios": 21, "roles": 27, "permisos": 29, "convenios": 34,
     "estado_apartados": 63, "auditoria": 64,
@@ -50,7 +50,7 @@ SCREEN_NAMES = {UI["comprobantes"]: "Comprobantes y notas", UI["emision_config"]
                 UI["prestamos"]: "Gestión de préstamos", UI["prestamos_pagos"]: "Procesar y gestionar pagos",
                 UI["prestamos_deuda"]: "Gestionar deuda (aplazar, reprogramar, refinanciar)"}
 # Módulos que se controlan enteros con su propia fila. Los demás no la muestran: vale lo marcado en cada pantalla.
-MODULE_ROWS = {UI["comisiones"]: "Reporte y porcentajes de comisión", UI["gastos"]: "Gastos, rendiciones, caja chica y categorías"}
+MODULE_ROWS = {UI["analisis"]: "Análisis de ventas", UI["comisiones"]: "Reporte y porcentajes de comisión", UI["gastos"]: "Gastos, rendiciones, caja chica y categorías"}
 ADMIN_SCREENS = (UI["usuarios"], UI["roles"], UI["permisos"], UI["convenios"], UI["registros_eliminados"])
 
 
@@ -310,7 +310,7 @@ READS: dict[str, tuple[str, ...]] = {
     "/api/sales": ("ventas",),
     "/api/sales/export.xlsx": ("ventas",),
     "/api/sales/{sale_id}": ("ventas", "venta_boleta", "venta_factura"),
-    "/api/analytics/sales": ("ventas",),
+    "/api/analytics/sales": ("analisis",),
     "/api/edocs": ("comprobantes", "boleta", "factura", "ventas"),
     "/api/edocs/external": ("comprobantes",),
     "/api/edocs/external/{external_id}": ("comprobantes", "boleta", "factura", "ventas"),

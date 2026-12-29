@@ -120,3 +120,16 @@ def test_hidden_screens_keep_their_permissions(client, auth):
         for i in added:
             db.query(UserInterface).filter_by(id=i).delete()
         db.commit()
+
+
+def test_sales_analysis_has_its_own_permission():
+    from app.permissions import RULES, UserPerms
+
+    screens, action = RULES[("GET", "/api/analytics/sales")]
+    assert UserPerms(screens={UI["analisis"]: {"view"}}).allows(screens, action)
+    assert not UserPerms(screens={UI["ventas"]: {"view"}}).allows(screens, action)
+
+
+def test_sales_analysis_is_listed_in_permissions(client, auth):
+    row = next(s for s in client.get("/api/admin/screens", headers=auth).json()["data"] if s["id"] == UI["analisis"])
+    assert row["own_row"] == "Análisis de ventas"

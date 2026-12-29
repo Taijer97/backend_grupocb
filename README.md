@@ -115,6 +115,7 @@ Saca un respaldo antes y aplica los archivos en este orden:
 | 20 | `2026-12-28_comunicacion_baja.sql` | Baja de comprobantes ante SUNAT (va **después** del 19) |
 | 21 | `2026-12-29_facturas_al_credito.sql` | Facturas al crédito: cuotas por cobrar de la venta y las informadas a SUNAT |
 | 22 | `2026-12-29_reestructuracion_prestamos.sql` | Préstamos: guarda cómo deshacer aplazamientos, reprogramaciones y refinanciamientos |
+| 23 | `2026-12-29_permiso_analisis.sql` | Permiso propio para Análisis de ventas; lo conservan los roles que ven Ventas |
 
 Los archivos 9, 10 y 11 se ejecutan una sola vez: si se repiten, dan error porque el índice o la columna ya existe.
 
