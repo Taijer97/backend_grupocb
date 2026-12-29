@@ -110,6 +110,8 @@ Saca un respaldo antes y aplica los archivos en este orden:
 | 15 | `2026-12-28_empresa_por_almacen.sql` | Empresa de cada almacén (va **después** de emisión electrónica) |
 | 16 | `2026-12-28_comprobantes_unify.sql` | Comprobantes importados de Unify, solo de consulta (va **después** de emisión electrónica) |
 | 17 | `2026-12-28_cruce_unify.sql` | Cruce de los comprobantes de Unify con los contratos (va **después** del 16) |
+| 18 | `2026-12-28_notas_electronicas.sql` | Notas de crédito y débito electrónicas (va **después** de emisión electrónica) |
+| 19 | `2026-12-28_notas_sobre_unify.sql` | Notas sobre los comprobantes importados de Unify (va **después** del 16 y del 18; una sola vez) |
 
 Los archivos 9, 10 y 11 se ejecutan una sola vez: si se repiten, dan error porque el índice o la columna ya existe.
 
@@ -196,6 +198,8 @@ Cada empresa emite solo lo que salió de sus almacenes ([`services/origin.py`](a
 
 Control en Créditos ([`services/emission.py`](app/services/emission.py)): cada contrato y cada producto lleva la etiqueta «Sin emitir», «Parcial», «Por confirmar» o «Emitido». Cuentan los comprobantes de producción no rechazados y los importados de Unify cruzados con sus productos. Se controlan todos los contratos; `EDOC_CONTROL_FROM` (opcional) limita el control desde esa fecha. Quedan sin etiqueta los contratos que solo tienen deuda refinanciada.
 
+Notas de crédito y débito ([`services/edoc_notes.py`](app/services/edoc_notes.py)): se emiten desde una boleta o factura ya aceptada por SUNAT, con su misma serie y numeración propia, o desde una importada de Unify (con la serie del punto de emisión; cuentan las notas que ya tenía en Unify). No cambian la venta, las cuotas ni el stock. Si la nota es de anulación o de error en el RUC y SUNAT la acepta, los productos se pueden emitir otra vez.
+
 Para producción, copia en la carpeta de `SUNAT_DIR` dos archivos por empresa. No se suben a Git ni se cargan desde la aplicación:
 
 - `<RUC>.p12` (o `.pfx`): certificado digital.
@@ -215,6 +219,6 @@ Los envíos reales que SUNAT no respondió se reintentan solos cada 10 minutos. 
 
 ## Pendiente
 
-- Notas de crédito y débito, y comunicación de baja de comprobantes electrónicos.
+- Comunicación de baja de comprobantes electrónicos.
 - Ventas al crédito en facturas electrónicas (hoy se emiten al contado).
 - El TXT de «Periodos de pago» tiene un formato provisional: falta ajustarlo con un archivo real de la UGEL (`_txt` en `app/routers/deductions.py`).

@@ -1349,9 +1349,9 @@ class EDoc(Base):
     issuer_id: Mapped[int] = mapped_column("id_issuer", ForeignKey("edoc_issuer.id"))
     point_id: Mapped[int] = mapped_column("id_point", ForeignKey("edoc_point.id"))
     store_id: Mapped[int] = mapped_column("id_store", Integer)
-    sale_id: Mapped[int] = mapped_column("id_sale", ForeignKey("sale.id_sale"), index=True)
+    sale_id: Mapped[int | None] = mapped_column("id_sale", ForeignKey("sale.id_sale"), index=True)  # None: nota sobre uno importado sin venta
     environment: Mapped[str] = mapped_column(String(16))
-    kind: Mapped[str] = mapped_column(String(2))  # 01 factura, 03 boleta
+    kind: Mapped[str] = mapped_column(String(2))  # 01 factura, 03 boleta, 07 nota de crédito, 08 nota de débito (ver EDocNote)
     series: Mapped[str] = mapped_column(String(4))
     number: Mapped[int] = mapped_column(Integer)
     issued_at: Mapped[datetime] = mapped_column(DateTime, index=True)
@@ -1382,6 +1382,18 @@ class EDoc(Base):
     @property
     def label(self) -> str:
         return f"{self.series}-{self.number:06d}"
+
+
+class EDocNote(Base):
+    """Qué boleta o factura modifica una nota de crédito o débito, y por qué. La nota misma es un EDoc (kind 07 u 08)."""
+
+    __tablename__ = "edoc_note"
+
+    edoc_id: Mapped[int] = mapped_column("id_edoc", ForeignKey("edoc.id", ondelete="CASCADE"), primary_key=True, autoincrement=False)
+    ref_id: Mapped[int | None] = mapped_column("id_ref", ForeignKey("edoc.id"), index=True)  # del sistema, o…
+    external_id: Mapped[int | None] = mapped_column("id_external", ForeignKey("edoc_external.id"), index=True)  # …importada de Unify
+    code: Mapped[str] = mapped_column(String(2))
+    reason: Mapped[str] = mapped_column(String(250))
 
 
 class EDocExternal(Base):

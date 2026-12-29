@@ -4,6 +4,8 @@
   (services/unify_match.py); los de prueba no.
 - Se controlan todos los contratos o, si se define ``EDOC_CONTROL_FROM``, desde esa fecha; de uno anterior se muestra su estado
   solo si tiene comprobante.
+- Una boleta o factura anulada con una nota de crédito que SUNAT aceptó (anulación o error en el RUC) deja de contar: sus productos
+  se pueden emitir otra vez. Las devoluciones y descuentos no la quitan: la venta sí tuvo su comprobante.
 - La deuda refinanciada no lleva comprobante: un contrato que solo tiene eso queda sin estado.
 """
 
@@ -15,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.models import Credit, EDoc, EDocExternalLine, Sale, SaleDetail
-from app.services import unify_match
+from app.services import edoc_notes, unify_match
 
 NONE, PARTIAL, WAITING, DONE = "SIN_EMITIR", "PARCIAL", "POR_CONFIRMAR", "EMITIDO"
 STATES = (NONE, PARTIAL, WAITING, DONE)
@@ -23,7 +25,11 @@ LABELS = {NONE: "Sin emitir", PARTIAL: "Parcial", WAITING: "Por confirmar", DONE
 _VALID = ("ACEPTADO", "OBSERVADO")
 # Lo que cubre de la venta: su total, salvo que se haya emitido con otro precio (ver routers/edocs.issue)
 _COVERS = func.coalesce(cast(func.json_extract(EDoc.items_json, "$[0].covers"), Numeric(12, 2)), EDoc.total)
-_REAL = (EDoc.environment == "PRODUCCION", EDoc.status != "RECHAZADO")
+
+
+def real() -> tuple:
+    """Condiciones: boletas y facturas reales que siguen en pie."""
+    return EDoc.environment == "PRODUCCION", EDoc.status != "RECHAZADO", EDoc.kind.in_(("01", "03")), edoc_notes.not_voided()
 
 
 def _ready() -> bool:
@@ -44,11 +50,11 @@ def join_state(stmt: Select, credit_ids: list[int] | None = None):
         return stmt, None, None, None
     only = [Sale.credit_id.in_(credit_ids)] if credit_ids is not None else []
     found = [select(Sale.credit_id.label("cid"), _COVERS.label("covered"), case((EDoc.status.in_(_VALID), 0), else_=1).label("waiting"))
-             .join(EDoc, EDoc.sale_id == Sale.id).where(Sale.deleted.is_(False), Sale.credit_id.is_not(None), *_REAL, *only)]
+             .join(EDoc, EDoc.sale_id == Sale.id).where(Sale.deleted.is_(False), Sale.credit_id.is_not(None), *real(), *only)]
     if unify_match.ready():
         found.append(select(Sale.credit_id.label("cid"), (SaleDetail.price * SaleDetail.quantity).label("covered"), literal(0).label("waiting"))
                      .join(SaleDetail, SaleDetail.sale_id == Sale.id).join(EDocExternalLine, EDocExternalLine.saledetail_id == SaleDetail.id)
-                     .where(EDocExternalLine.excluded.is_(False), Sale.deleted.is_(False), Sale.credit_id.is_not(None), *only))
+                     .where(EDocExternalLine.excluded.is_(False), edoc_notes.not_voided_external(EDocExternalLine.external_id), Sale.deleted.is_(False), Sale.credit_id.is_not(None), *only))
     one = union_all(*found).subquery()
     docs = select(one.c.cid, func.sum(one.c.covered).label("covered"), func.sum(one.c.waiting).label("waiting")).group_by(one.c.cid).subquery()
     due = (select(Sale.credit_id.label("cid"), func.sum(SaleDetail.price * SaleDetail.quantity).label("due"))
@@ -78,7 +84,7 @@ def by_line(db: Session, sale: Sale) -> dict[int, dict]:
         return {}
     qty: dict[int, int] = {}
     docs: dict[int, list[EDoc]] = {}
-    for d in db.scalars(select(EDoc).where(EDoc.sale_id == sale.id, *_REAL).order_by(EDoc.id)):
+    for d in db.scalars(select(EDoc).where(EDoc.sale_id == sale.id, *real()).order_by(EDoc.id)):
         for i in json.loads(d.items_json):
             qty[i["line_id"]] = qty.get(i["line_id"], 0) + i["quantity"]
             own = docs.setdefault(i["line_id"], [])

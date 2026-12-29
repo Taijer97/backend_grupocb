@@ -7,7 +7,8 @@
   responde, la venta queda registrada y el comprobante se reintenta solo cada 10 minutos.
 - En BETA no cambia el registro de ventas; desde el detalle de una venta se emiten comprobantes de prueba.
 - De un contrato se emite una boleta por sus productos; la deuda refinanciada no entra (ya tuvo su comprobante).
-- Falta: notas de crédito y débito, y comunicación de baja.
+- Una nota de crédito o débito modifica una boleta o factura que SUNAT ya aceptó (services/edoc_notes.py), o una importada de Unify; no cambia la venta.
+- Falta: comunicación de baja.
 """
 
 import asyncio
@@ -28,14 +29,14 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app import audit
 from app.database import SessionLocal, engine, get_db
-from app.models import EDoc, EDocExternal, EDocExternalLine, EDocIssuer, EDocPoint, EDocWarehouse, Employee, InvUnit, InvUnitIdentifier, OrgLocation, Product, Sale, SaleDetail, Store, StoreEstablishmentLink, UnitTrackingTemplateLine
+from app.models import EDoc, EDocExternal, EDocExternalLine, EDocIssuer, EDocNote, EDocPoint, EDocWarehouse, Employee, InvUnit, InvUnitIdentifier, OrgLocation, Product, Sale, SaleDetail, Store, StoreEstablishmentLink, UnitTrackingTemplateLine
 from app.permissions import UI, user_perms
 from app.realtime import realtime
 from app.routers import edocs_external
 from app.schemas import ApiList, ApiResponse
 from app.security import get_current_user
 from app.services import edocs as svc
-from app.services import origin, unify_match
+from app.services import edoc_notes, emission, origin, unify_match
 from app.services.edocs import BETA, BOLETA, ERROR, FACTURA, KIND_LABEL, OFF, PENDING, PROD, REJECTED, SENDING
 from app.store_scope import check_store, store_scope
 
@@ -147,6 +148,20 @@ class EDocRow(BaseModel):
     sunat_message: str | None
     attempts: int
     add_by: str | None
+    voided_by: str | None = None  # nota de crédito que lo anuló
+
+
+class NoteOf(BaseModel):
+    """De una nota: qué modifica y por qué."""
+
+    ref_id: int
+    ref_external: bool
+    ref_kind: str
+    ref_label: str
+    ref_date: datetime
+    code: str
+    code_label: str
+    reason: str
 
 
 class ItemOut(BaseModel):
@@ -155,6 +170,7 @@ class ItemOut(BaseModel):
     quantity: int
     price: Decimal
     total: Decimal
+    left: int = 0  # cantidad que todavía se puede acreditar
 
 
 class EDocOut(EDocRow):
@@ -173,6 +189,10 @@ class EDocOut(EDocRow):
     qr_svg: str
     logo: str | None
     has_cdr: bool
+    note: NoteOf | None = None
+    notes: list[edoc_notes.NoteRow] = []
+    reasons: list[edoc_notes.ReasonOut] = []  # motivos de las notas que se pueden emitir ahora; vacío si no se puede
+    credit_left: Decimal = Decimal(0)
 
 
 class PartOut(BaseModel):
@@ -219,18 +239,30 @@ def _store_name(db: Session, store_id: int) -> str | None:
 
 def _full(db: Session, d: EDoc) -> EDocOut:
     svg = segno.make(svc.qr_text(d), error="m", micro=False).svg_inline(scale=1, border=2, omitsize=True)
-    return EDocOut(**_row(d, _store_name(db, d.store_id)), trade_name=d.issuer.trade_name, fiscal_address=d.issuer.address, address=d.point.address,
+    rows = json.loads(d.items_json)
+    extra: dict = {}
+    qty_left = [0] * len(rows)
+    if d.kind in (BOLETA, FACTURA):
+        ref = edoc_notes.own_ref(db, d)
+        qty_left = edoc_notes.left(ref)[1]
+        extra = dict(edoc_notes.summary(ref, d.status in edoc_notes.VALID))
+    elif edoc_notes.ready() and (n := db.get(EDocNote, d.id)):
+        ref = _note_source(db, n)
+        extra["note"] = NoteOf(ref_id=ref.id, ref_external=ref.external, ref_kind=ref.kind, ref_label=ref.label, ref_date=ref.issued, code=n.code,
+                               code_label=edoc_notes.REASONS[d.kind][n.code].label, reason=n.reason)
+    return EDocOut(**_row(d, _store_name(db, d.store_id)), **extra, trade_name=d.issuer.trade_name, fiscal_address=d.issuer.address, address=d.point.address,
                    client_doc_type=d.client_doc_type, client_address=d.client_address, igv_mode=d.igv_mode, taxable=d.taxable, exempt=d.exempt,
-                   igv=d.igv, items=[ItemOut(**{k: i[k] for k in ItemOut.model_fields}) for i in json.loads(d.items_json)],
+                   igv=d.igv, items=[ItemOut(left=left, **{k: i[k] for k in ItemOut.model_fields if k != "left"}) for i, left in zip(rows, qty_left)],
                    in_words=svc.in_words(d.total), digest=d.digest, qr_svg=svg, logo=svc.logo(d.issuer.ruc), has_cdr=bool(d.cdr))
 
 
 # ---------------------------------------------------------------- Emisión
-def _sign(d: EDoc) -> None:
+def _sign(d: EDoc, note: SimpleNamespace | None = None) -> None:
+    """``note``: solo en las notas; qué comprobante modifican y por qué."""
     items = [svc.Item(code=i["code"], description=i["description"], quantity=i["quantity"],
                       **{k: Decimal(i[k]) for k in ("price", "total", "base", "igv")}) for i in json.loads(d.items_json)]
     view = SimpleNamespace(**{k: getattr(d, k) for k in ("issuer", "point", "kind", "series", "number", "issued_at", "client_doc_type", "client_doc",
-                                                         "client_name", "client_address", "igv_mode", "taxable", "exempt", "igv", "total")}, items=items)
+                                                         "client_name", "client_address", "igv_mode", "taxable", "exempt", "igv", "total")}, items=items, note=note)
     try:
         xml, d.digest = svc.sign(svc.build_xml(view), svc.credentials(d.issuer.ruc, d.environment))
     except svc.EDocError as e:
@@ -301,6 +333,17 @@ def describe(db: Session, lines: list[tuple[SaleDetail, list[int]]]) -> list[str
     return [" - ".join(filter(None, [ln.description or ln.product.name, "; ".join(" / ".join(found[u]) for u in units if u in found)])) for ln, units in lines]
 
 
+def _next_number(db: Session, point: EDocPoint, env: str, kind: str, series: str, start: int = 1) -> int:
+    """El punto queda bloqueado hasta el commit: dos ventas a la vez no toman el mismo número."""
+    db.execute(select(EDocPoint.id).where(EDocPoint.id == point.id).with_for_update())
+    last = db.scalar(select(func.max(EDoc.number)).where(EDoc.issuer_id == point.issuer_id, EDoc.environment == env, EDoc.kind == kind,
+                                                        EDoc.series == series)) or 0
+    number = max(last + 1, start if env == PROD else 1)
+    if number > 99_999_999:
+        raise bad(f"La serie {series} ya no tiene números disponibles")
+    return number
+
+
 def issue(db: Session, sale: Sale, lines: list[tuple[SaleDetail, int, list[int]]], point: EDocPoint, kind: str, user: Employee,
           client: tuple[str, str, str] | None = None, texts: dict[int, str] | None = None,
           prices: dict[int, Decimal] | None = None) -> EDoc:
@@ -315,14 +358,8 @@ def issue(db: Session, sale: Sale, lines: list[tuple[SaleDetail, int, list[int]]
         rows[0]["covers"] = float(sum(Decimal(ln.price or 0) * qty for ln, qty, _ in lines))
     doc, name, address = client or (sale.cus_idn or "", (sale.cus_name or "").strip(), (sale.cus_address or "").strip())
     doc_type, doc = _client(kind, doc, name, address, totals.total)
-    # El punto queda bloqueado hasta el commit: dos ventas a la vez no toman el mismo número
-    db.execute(select(EDocPoint.id).where(EDocPoint.id == point.id).with_for_update())
     series, start = ((point.ticket_series, point.ticket_start) if kind == BOLETA else (point.invoice_series, point.invoice_start))
-    last = db.scalar(select(func.max(EDoc.number)).where(EDoc.issuer_id == point.issuer_id, EDoc.environment == env, EDoc.kind == kind,
-                                                        EDoc.series == series)) or 0
-    number = max(last + 1, start if env == PROD else 1)
-    if number > 99_999_999:
-        raise bad(f"La serie {series} ya no tiene números disponibles")
+    number = _next_number(db, point, env, kind, series, start)
     now = svc.now_pe()
     d = EDoc(issuer=point.issuer, point=point, store_id=sale.store_id, sale_id=sale.id, environment=env, kind=kind, series=series, number=number,
              issued_at=now, client_doc_type=doc_type, client_doc=doc, client_name=name,
@@ -363,7 +400,7 @@ def deliver(doc_id: int) -> None:
     realtime.invalidate(["edocs", "sale", "sales", "credits", "credit"])
     if prod and r.status in (REJECTED, ERROR):
         realtime.notify("SUNAT no aceptó un comprobante", f"{label}: {r.message[:160]}", screens=[UI["comprobantes"]],
-                        link=f"/emision/comprobantes?venta={sale_id}", tone="warn")
+                        link=f"/emision/comprobantes{f'?venta={sale_id}' if sale_id else ''}", tone="warn")
 
 
 async def retry_loop() -> None:
@@ -398,9 +435,9 @@ def sale_split(db: Session, sale: Sale, chosen: dict[int, int] | None = None) ->
 
 
 def _issued(db: Session, sale_id: int) -> list[tuple[EDoc, dict[int, int]]]:
-    """Comprobantes reales y no rechazados de la venta, con la cantidad que lleva cada línea."""
+    """Boletas y facturas reales de la venta, ni rechazadas ni anuladas, con la cantidad que lleva cada línea."""
     out = []
-    for d in db.scalars(select(EDoc).where(EDoc.sale_id == sale_id, EDoc.environment == PROD, EDoc.status != REJECTED).order_by(EDoc.id)):
+    for d in db.scalars(select(EDoc).where(EDoc.sale_id == sale_id, *emission.real()).order_by(EDoc.id)):
         qty: dict[int, int] = {}
         for i in json.loads(d.items_json):
             qty[i["line_id"]] = qty.get(i["line_id"], 0) + i["quantity"]
@@ -561,6 +598,7 @@ def _get(db: Session, doc_id: int, scope: int | None) -> EDoc:
 @router.get("", response_model=ApiList[EDocRow])
 def list_edocs(q: str | None = None, state: str | None = Query(None, max_length=16), kind: Literal["01", "03", "07", "08"] | None = None,
                source: Literal["SISTEMA", "UNIFY"] | None = None, environment: Literal["BETA", "PRODUCCION"] | None = None, issuer_id: int | None = None, sale_id: int | None = None,
+               notable: bool = Query(False, description="solo boletas y facturas a las que se les puede emitir una nota"),
                date_from: date | None = None, date_to: date | None = None, page: int = Query(1, ge=1), take: int = Query(25, ge=1, le=250),
                db: Session = Depends(get_db), scope: int | None = Depends(store_scope)):
     if not tables_ready():
@@ -598,6 +636,9 @@ def list_edocs(q: str | None = None, state: str | None = Query(None, max_length=
     if sale_id is not None and external:
         xconds.append(X.id.in_(select(EDocExternalLine.external_id).join(SaleDetail, SaleDetail.id == EDocExternalLine.saledetail_id)
                                .where(SaleDetail.sale_id == sale_id, EDocExternalLine.excluded.is_(False))))
+    if notable:
+        conds += [EDoc.kind.in_((BOLETA, FACTURA)), EDoc.status.in_(edoc_notes.VALID), edoc_notes.not_voided()]
+        xconds += [X.kind.in_((BOLETA, FACTURA)), edoc_notes.not_voided_external(X.id)]
     parts, total = [], 0
     if source != "UNIFY":
         total += db.scalar(select(func.count()).select_from(EDoc).where(*conds)) or 0
@@ -612,13 +653,15 @@ def list_edocs(q: str | None = None, state: str | None = Query(None, max_length=
                           .offset((page - 1) * take).limit(take)).all()
     out: dict[tuple[int, int], EDocRow] = {}
     if ids := [i for own, i in page_ids if own]:
+        notes = edoc_notes.of_docs(db, ids)
         for d, s in db.execute(select(EDoc, Store.name).outerjoin(Store, Store.id == EDoc.store_id).where(EDoc.id.in_(ids)).options(joinedload(EDoc.issuer))):
-            out[1, d.id] = EDocRow(**_row(d, s))
+            out[1, d.id] = EDocRow(**_row(d, s), voided_by=edoc_notes.voided_by(notes.get(d.id, [])))
     if ids := [i for own, i in page_ids if not own]:
+        notes = edoc_notes.of_docs(db, ids, external=True)
         for x in db.scalars(select(X).where(X.id.in_(ids)).options(joinedload(X.issuer))):
             out[0, x.id] = EDocRow(source="UNIFY", id=x.id, kind=x.kind, label=x.label, environment=PROD, issued_at=datetime.combine(x.issue_date, time.min),
                                    issuer_name=x.issuer.name, issuer_ruc=x.issuer.ruc, store_name=x.point or "—", sale_id=None, client_doc=x.client_doc,
-                                   client_name=x.client_name, total=x.total, status=None, sunat_code=None, sunat_message=None, attempts=0, add_by=x.add_by)
+                                   client_name=x.client_name, total=x.total, status=None, sunat_code=None, sunat_message=None, attempts=0, add_by=x.add_by, voided_by=edoc_notes.voided_by(notes.get(x.id, []), external=True))
     return ApiList(data=[out[own, i] for own, i in page_ids if (own, i) in out], total=total)
 
 
@@ -827,6 +870,116 @@ class SendIn(BaseModel):
     client_doc: str | None = Field(None, max_length=11)
     client_name: str | None = Field(None, max_length=255)
     client_address: str | None = Field(None, max_length=255)
+    reason: str | None = Field(None, min_length=3, max_length=250)  # de una nota, su sustento
+
+    @field_validator("reason", mode="before")
+    @classmethod
+    def _tidy(cls, v):
+        return _one_line(v) if isinstance(v, str) else v
+
+
+class NoteIn(BaseModel):
+    kind: Literal["07", "08"]
+    code: str = Field(pattern=r"^\d{2}$")
+    reason: str = Field(min_length=3, max_length=250)
+    items: dict[int, Annotated[int, Field(ge=0, le=1_000_000)]] = {}  # posición del producto → cantidad que se devuelve
+    amount: Decimal | None = Field(None, gt=0, le=999_999, decimal_places=2)
+
+    @field_validator("reason", mode="before")
+    @classmethod
+    def _tidy(cls, v):
+        return _one_line(v) if isinstance(v, str) else v
+
+
+def _need_notes() -> None:
+    if not edoc_notes.ready():
+        raise HTTPException(status.HTTP_409_CONFLICT, f"Falta ejecutar sql/{edoc_notes.missing_sql()} en la base de datos.")
+
+
+@router.post("/{doc_id}/notes", response_model=ApiResponse[EDocOut], status_code=201)
+def add_note(doc_id: int, body: NoteIn, tasks: BackgroundTasks, db: Session = Depends(get_db), user: Employee = Depends(get_current_user),
+             scope: int | None = Depends(store_scope)):
+    """Nota de crédito o débito sobre una boleta o factura que SUNAT ya aceptó, en su mismo ambiente. La venta no cambia."""
+    d = _get(db, doc_id, scope)
+    _need_notes()
+    if d.kind not in (BOLETA, FACTURA):
+        raise bad("Una nota solo modifica boletas y facturas")
+    # Bloqueado hasta el commit: dos notas a la vez no acreditan lo mismo dos veces
+    db.execute(select(EDoc.id).where(EDoc.id == d.id).with_for_update())
+    db.refresh(d)
+    if d.status not in edoc_notes.VALID:
+        raise HTTPException(status.HTTP_409_CONFLICT, f"SUNAT todavía no aceptó {d.label}: no se le puede emitir una nota")
+    if d.environment == PROD and d.issuer.environment != PROD:
+        raise bad(f"{d.issuer.name} no tiene activada la emisión en producción")
+    client = {k: getattr(d, k) for k in ("client_doc_type", "client_doc", "client_name", "client_address")}
+    return _issue_note(db, tasks, user, edoc_notes.own_ref(db, d), body, d.point, d.environment, d.series, d.store_id, d.sale_id, client)
+
+
+@router.post("/external/{external_id}/notes", response_model=ApiResponse[EDocOut], status_code=201)
+def add_external_note(external_id: int, body: NoteIn, tasks: BackgroundTasks, db: Session = Depends(get_db), user: Employee = Depends(get_current_user),
+                      scope: int | None = Depends(store_scope)):
+    """Nota sobre una boleta o factura importada de Unify. Sale con el ambiente actual de la empresa: en pruebas, no afecta a la real."""
+    _need_tables()
+    seen = edocs_external._get(db, external_id, scope)  # comprueba que exista y que esta persona lo pueda ver
+    _need_notes()
+    if seen.kind not in (BOLETA, FACTURA):
+        raise bad("Una nota solo modifica boletas y facturas")
+    x = db.scalar(select(EDocExternal).where(EDocExternal.id == external_id).options(joinedload(EDocExternal.issuer)).with_for_update(of=EDocExternal))
+    if x.issuer.environment == OFF:
+        raise bad(f"{x.issuer.name} no tiene activada la emisión electrónica")
+    sale = db.get(Sale, seen.sales[0].sale_id) if seen.sales else None
+    points = db.execute(select(EDocPoint, Store.name).outerjoin(Store, Store.id == EDocPoint.store_id).where(EDocPoint.issuer_id == x.issuer_id, EDocPoint.active.is_(True))
+                        .options(joinedload(EDocPoint.issuer)).order_by(EDocPoint.id)).all()
+    if not points:
+        raise bad(f"{x.issuer.name} no tiene punto de emisión: agrégalo en Configuración de emisión")
+    place = (x.point or "").strip().upper()
+    # El de la tienda de la venta; si no, el de la sede donde se emitió; si no, el primero de la empresa
+    point = next((p for p, _ in points if sale and p.store_id == sale.store_id), None) or next((p for p, n in points if place and place in (n or "").upper()), points[0][0])
+    client = {"client_doc_type": x.client_doc_type, "client_doc": x.client_doc, "client_name": x.client_name, "client_address": None}
+    series = point.ticket_series if x.kind == BOLETA else point.invoice_series
+    return _issue_note(db, tasks, user, edoc_notes.external_ref(db, x), body, point, edoc_notes.external_env(x), series, point.store_id, sale.id if sale else None, client)
+
+
+def _issue_note(db: Session, tasks: BackgroundTasks, user: Employee, ref: edoc_notes.Ref, body: NoteIn, point: EDocPoint, env: str, series: str,
+                store_id: int, sale_id: int | None, client: dict) -> ApiResponse[EDocOut]:
+    if label := edoc_notes.voided_by(ref.notes, ref.external):
+        raise HTTPException(status.HTTP_409_CONFLICT, f"{ref.label} ya está anulada con la nota de crédito {label}")
+    try:
+        rows, totals = edoc_notes.build(ref, body.kind, body.code, body.reason, body.items, body.amount)
+    except edoc_notes.NoteError as e:
+        raise bad(str(e)) from None
+    now = svc.now_pe()
+    start = 1
+    if edocs_external.table_ready():  # si Unify usó esa misma serie para notas, se sigue después
+        X = EDocExternal
+        start += db.scalar(select(func.max(X.number)).where(X.issuer_id == point.issuer_id, X.kind == body.kind, X.series == series)) or 0
+    d = EDoc(issuer=point.issuer, point=point, store_id=store_id, sale_id=sale_id, environment=env, kind=body.kind, series=series,
+             number=_next_number(db, point, env, body.kind, series, start), issued_at=now, igv_mode=ref.igv_mode, taxable=totals.taxable, exempt=totals.exempt,
+             igv=totals.igv, total=totals.total, items_json=json.dumps(rows, default=str, ensure_ascii=False), status=PENDING, attempts=0,
+             add_by=user.fullname, add_time=now, digest="", xml="", **client)
+    _sign(d, _note_ref(ref, body.code, body.reason))
+    db.add(d)
+    try:
+        db.flush()
+        db.add(EDocNote(edoc_id=d.id, code=body.code, reason=body.reason, **({"external_id": ref.id} if ref.external else {"ref_id": ref.id})))
+        audit.note("edoc", d.id, {"nota": [None, f"{KIND_LABEL[d.kind]} {d.label} sobre {ref.label} · S/ {d.total}"],
+                                  "motivo": [None, f"{edoc_notes.REASONS[body.kind][body.code].label}: {body.reason}"]})
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status.HTTP_409_CONFLICT, "Otra persona emitió un comprobante al mismo tiempo. Vuelve a intentarlo.") from None
+    tasks.add_task(deliver, d.id)
+    return ApiResponse(data=_full(db, d))
+
+
+def _note_source(db: Session, n: EDocNote) -> edoc_notes.Ref:
+    if n.external_id is not None:
+        return edoc_notes.external_ref(db, db.get(EDocExternal, n.external_id))
+    return edoc_notes.own_ref(db, db.get(EDoc, n.ref_id))
+
+
+def _note_ref(ref: edoc_notes.Ref, code: str, reason: str) -> SimpleNamespace:
+    return SimpleNamespace(ref=f"{ref.series}-{ref.number}", ref_kind=ref.kind, code=code, reason=reason)
 
 
 @router.delete("/{doc_id}", response_model=ApiResponse[None])
@@ -835,10 +988,15 @@ def delete_test(doc_id: int, db: Session = Depends(get_db), scope: int | None = 
     d = _get(db, doc_id, scope)
     if d.environment != BETA:
         raise HTTPException(status.HTTP_409_CONFLICT, f"{d.label} es un comprobante real: no se puede eliminar")
+    if notes := edoc_notes.of_docs(db, [doc_id]).get(doc_id):
+        raise HTTPException(status.HTTP_409_CONFLICT, f"Elimina primero su {KIND_LABEL[notes[-1][0].kind].lower()} {notes[-1][0].label}")
+    if edoc_notes.ready():
+        db.execute(delete(EDocNote).where(EDocNote.edoc_id == doc_id))  # si es una nota; se deshace si el borrado de abajo no procede
     # Con las condiciones en el propio borrado: si en este instante se empieza a enviar, no se borra
     gone = db.execute(delete(EDoc).where(EDoc.id == doc_id, EDoc.environment == BETA, EDoc.status != SENDING)
                       .execution_options(synchronize_session=False)).rowcount
     if not gone:
+        db.rollback()
         raise HTTPException(status.HTTP_409_CONFLICT, "Se está enviando a SUNAT: espera unos segundos y vuelve a intentarlo")
     audit.note("edoc", doc_id, {"comprobante de prueba": [f"{KIND_LABEL[d.kind]} {d.label} · {d.client_name} · S/ {d.total}", None]})
     db.commit()
@@ -849,11 +1007,16 @@ def delete_test(doc_id: int, db: Session = Depends(get_db), scope: int | None = 
 def send(doc_id: int, body: SendIn, db: Session = Depends(get_db), scope: int | None = Depends(store_scope)):
     d = _get(db, doc_id, scope)
     if d.status == ERROR:  # no llegó a registrarse en SUNAT: se rehace con los datos y el certificado actuales
-        if body.client_name is not None:
+        note = None
+        if d.kind not in (BOLETA, FACTURA):  # el cliente es el del comprobante que modifica: solo se corrige el sustento
+            n = db.get(EDocNote, d.id)
+            n.reason = body.reason or n.reason
+            note = _note_ref(_note_source(db, n), n.code, n.reason)
+        elif body.client_name is not None:
             d.client_doc_type, d.client_doc = _client(d.kind, body.client_doc or "", body.client_name, body.client_address, d.total)
             d.client_name, d.client_address = body.client_name.strip().upper(), (body.client_address or "").strip().upper() or None
         d.issued_at = svc.now_pe()
-        _sign(d)
+        _sign(d, note)
         d.status = PENDING
         db.commit()
     elif d.status not in (PENDING, SENDING):

@@ -131,9 +131,11 @@ RULES: dict[tuple[str, str], tuple[tuple[int, ...], str]] = {
     # Emisión electrónica
     ("POST", "/api/edocs/emit"): ((UI["boleta"], UI["factura"]), "add"),
     ("POST", "/api/edocs/{doc_id}/send"): ((UI["boleta"], UI["factura"], UI["comprobantes"]), "add"),
+    ("POST", "/api/edocs/{doc_id}/notes"): ((UI["comprobantes"],), "add"),
     ("DELETE", "/api/edocs/{doc_id}"): ((UI["comprobantes"],), "delete"),  # solo los de prueba
     ("POST", "/api/edocs/external/preview"): ((UI["comprobantes"],), "add"),
     ("POST", "/api/edocs/external/import"): ((UI["comprobantes"],), "add"),
+    ("POST", "/api/edocs/external/{external_id}/notes"): ((UI["comprobantes"],), "add"),
     ("POST", "/api/edocs/external/match"): ((UI["comprobantes"],), "add"),
     ("PUT", "/api/edocs/external/{external_id}/link"): ((UI["comprobantes"],), "edit"),
     ("DELETE", "/api/edocs/external/issuer/{issuer_id}"): ((UI["comprobantes"],), "delete"),

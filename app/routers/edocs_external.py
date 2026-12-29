@@ -24,13 +24,13 @@ from sqlalchemy.orm import Session, joinedload
 
 from app import audit
 from app.database import engine, get_db
-from app.models import EDocExternal, EDocExternalLine, EDocIssuer, Employee, Sale, SaleDetail
+from app.models import EDocExternal, EDocExternalLine, EDocIssuer, EDocNote, Employee, Sale, SaleDetail
 from app.realtime import realtime
 from app.routers.credits import voucher
 from app.schemas import ApiResponse
 from app.security import get_current_user
 from app.services import edocs as svc
-from app.services import unify_match
+from app.services import edoc_notes, unify_match
 from app.services.xls import XlsError, read_rows
 from app.store_scope import store_scope
 
@@ -128,6 +128,12 @@ class ExternalOut(BaseModel):
     in_words: str
     qr_svg: str
     logo: str | None
+    environment: str  # con qué ambiente saldrían sus notas
+    igv_mode: str
+    voided_by: str | None = None
+    notes: list[edoc_notes.NoteRow] = []
+    reasons: list[edoc_notes.ReasonOut] = []
+    credit_left: Decimal = Decimal(0)
 
 
 # ---------------------------------------------------------------- Lectura del Excel
@@ -303,6 +309,8 @@ def do_import(issuer_id: int = Query(...), data: bytes = FILE, db: Session = Dep
 def remove_all(issuer_id: int, db: Session = Depends(get_db), scope: int | None = Depends(store_scope)):
     """Quita todo lo importado de una empresa (p. ej. si se eligió la equivocada). No toca Unify ni lo emitido aquí."""
     issuer = _issuer(db, issuer_id, scope, lock=True)
+    if edoc_notes.ready() and db.scalar(select(EDocNote.edoc_id).join(X, X.id == EDocNote.external_id).where(X.issuer_id == issuer.id).limit(1)):
+        raise HTTPException(status.HTTP_409_CONFLICT, "Ya se emitieron notas sobre comprobantes importados de esta empresa: no se pueden quitar")
     if unify_match.ready():
         db.execute(delete(L).where(L.external_id.in_(select(X.id).where(X.issuer_id == issuer.id))))
     n = db.execute(delete(X).where(X.issuer_id == issuer.id)).rowcount
@@ -353,6 +361,8 @@ def _get(db: Session, external_id: int, scope: int | None) -> ExternalOut:
     own = {"issuer_name": d.issuer.name, "issuer_ruc": d.issuer.ruc, "trade_name": d.issuer.trade_name, "fiscal_address": d.issuer.address,
            "in_words": svc.in_words(d.total), "logo": svc.logo(d.issuer.ruc), "sales": list(sales.values()), "unlinked": unlinked,
            "qr_svg": segno.make(svc.qr_text(view), error="m", micro=False).svg_inline(scale=1, border=2, omitsize=True)}
+    ref = edoc_notes.external_ref(db, d)
+    own |= {"environment": edoc_notes.external_env(d), "igv_mode": ref.igv_mode, **dict(edoc_notes.summary(ref))}
     return ExternalOut(**{k: getattr(d, k) for k in ExternalOut.model_fields if k not in own}, **own)
 
 

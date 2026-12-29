@@ -134,7 +134,7 @@ def test_import(client, auth, issuers):
     assert unify["total"] == 5 and get()["total"] == own["total"] + 5
     assert [x["label"] for x in unify["data"]] == ["F001-000231", "FC01-000033", "B001-000011", "B001-000010", "B001-000009"]
     assert unify["data"][4] | {"id": 0} == unify["data"][4] | {"id": 0, "source": "UNIFY", "client_doc": "01234567", "client_name": "CLIENTE ÑANDÚ", "sale_id": None, "status": None}
-    assert get(q="abc123")["total"] == 4 and get(q="B001-10", source="UNIFY")["total"] == 1 and get(kind="07")["total"] == 1
+    assert get(q="abc123")["total"] == 4 and get(q="B001-10", source="UNIFY")["total"] == 1 and get(kind="07", source="UNIFY")["total"] == 1
     assert get(source="UNIFY", state="ACEPTADO")["total"] == get(source="UNIFY", environment="BETA")["total"] == 0
     assert get(source="UNIFY", date_from="2026-12-07")["total"] == 2 and get(source="UNIFY", issuer_id=two)["total"] == 0
     seen = [(x["source"], x["id"]) for p in range(1, 60) for x in get(page=p, take=3)["data"]]

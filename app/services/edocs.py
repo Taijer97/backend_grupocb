@@ -35,8 +35,8 @@ from app.config import get_settings
 CENT = Decimal("0.01")
 IGV = Decimal("0.18")
 PERU = timezone(timedelta(hours=-5))  # sin horario de verano
-BOLETA, FACTURA = "03", "01"
-KIND_LABEL = {BOLETA: "Boleta de venta electrónica", FACTURA: "Factura electrónica"}
+BOLETA, FACTURA, CREDIT, DEBIT = "03", "01", "07", "08"
+KIND_LABEL = {BOLETA: "Boleta de venta electrónica", FACTURA: "Factura electrónica", CREDIT: "Nota de crédito electrónica", DEBIT: "Nota de débito electrónica"}
 GRAVADO, EXONERADO = "GRAVADO", "EXONERADO"
 OFF, BETA, PROD = "OFF", "BETA", "PRODUCCION"
 # Estados: ver models.EDoc
@@ -306,26 +306,36 @@ def build_xml(d) -> bytes:
     cus_address = (f'<cac:RegistrationAddress><cac:AddressLine><cbc:Line>{_t(d.client_address, 200)}</cbc:Line></cac:AddressLine>'
                    '</cac:RegistrationAddress>') if d.client_address else ""
     trade = f"<cac:PartyName><cbc:Name>{_t(iss.trade_name)}</cbc:Name></cac:PartyName>" if iss.trade_name else ""
+    # Una nota es casi el mismo documento: cambian la raíz, los nombres de las líneas y el total, y dice qué comprobante modifica
+    root, line_tag, qty_tag, total_tag = {CREDIT: ("CreditNote", "CreditNoteLine", "CreditedQuantity", "LegalMonetaryTotal"),
+                                          DEBIT: ("DebitNote", "DebitNoteLine", "DebitedQuantity", "RequestedMonetaryTotal"),
+                                          }.get(d.kind, ("Invoice", "InvoiceLine", "InvoicedQuantity", "LegalMonetaryTotal"))
+    is_note = d.kind in (CREDIT, DEBIT)
+    type_code = "" if is_note else f'<cbc:InvoiceTypeCode listID="0101">{d.kind}</cbc:InvoiceTypeCode>'
+    modifies = (f'<cac:DiscrepancyResponse><cbc:ReferenceID>{d.note.ref}</cbc:ReferenceID><cbc:ResponseCode>{d.note.code}</cbc:ResponseCode>'
+                f'<cbc:Description>{_t(d.note.reason, 250)}</cbc:Description></cac:DiscrepancyResponse><cac:BillingReference><cac:InvoiceDocumentReference>'
+                f'<cbc:ID>{d.note.ref}</cbc:ID><cbc:DocumentTypeCode>{d.note.ref_kind}</cbc:DocumentTypeCode></cac:InvoiceDocumentReference></cac:BillingReference>'
+                ) if is_note else ""
     terms = ("<cac:PaymentTerms><cbc:ID>FormaPago</cbc:ID><cbc:PaymentMeansID>Contado</cbc:PaymentMeansID></cac:PaymentTerms>"
              if d.kind == FACTURA else "")
     lines = ""
     for i, it in enumerate(d.items, 1):
         unit = (it.base / it.quantity).quantize(Decimal("0.0000000001"), ROUND_HALF_UP)
         lines += (
-            f'<cac:InvoiceLine><cbc:ID>{i}</cbc:ID><cbc:InvoicedQuantity unitCode="NIU">{it.quantity}</cbc:InvoicedQuantity>'
+            f'<cac:{line_tag}><cbc:ID>{i}</cbc:ID><cbc:{qty_tag} unitCode="NIU">{it.quantity}</cbc:{qty_tag}>'
             f'<cbc:LineExtensionAmount currencyID="PEN">{it.base}</cbc:LineExtensionAmount>'
             f'<cac:PricingReference><cac:AlternativeConditionPrice><cbc:PriceAmount currencyID="PEN">{it.price}</cbc:PriceAmount>'
             '<cbc:PriceTypeCode>01</cbc:PriceTypeCode></cac:AlternativeConditionPrice></cac:PricingReference>'
             f'{_tax_total(it.base, it.igv, d.igv_mode, line=True)}'
             f'<cac:Item><cbc:Description>{_t(it.description, 500)}</cbc:Description>'
             f'{f"<cac:SellersItemIdentification><cbc:ID>{_t(it.code, 30)}</cbc:ID></cac:SellersItemIdentification>" if it.code else ""}</cac:Item>'
-            f'<cac:Price><cbc:PriceAmount currencyID="PEN">{unit}</cbc:PriceAmount></cac:Price></cac:InvoiceLine>')
-    ns = " ".join(f'xmlns{":" + k if k else ""}="{v}"' for k, v in NS.items())
+            f'<cac:Price><cbc:PriceAmount currencyID="PEN">{unit}</cbc:PriceAmount></cac:Price></cac:{line_tag}>')
+    ns = " ".join(f'xmlns{":" + k if k else ""}="{v}"' for k, v in {**NS, None: NS[None].replace("Invoice", root)}.items())
     xml = (
-        f'<Invoice {ns}><ext:UBLExtensions><ext:UBLExtension><ext:ExtensionContent></ext:ExtensionContent></ext:UBLExtension></ext:UBLExtensions>'
+        f'<{root} {ns}><ext:UBLExtensions><ext:UBLExtension><ext:ExtensionContent></ext:ExtensionContent></ext:UBLExtension></ext:UBLExtensions>'
         '<cbc:UBLVersionID>2.1</cbc:UBLVersionID><cbc:CustomizationID>2.0</cbc:CustomizationID>'
         f'<cbc:ID>{d.series}-{d.number}</cbc:ID><cbc:IssueDate>{d.issued_at:%Y-%m-%d}</cbc:IssueDate><cbc:IssueTime>{d.issued_at:%H:%M:%S}</cbc:IssueTime>'
-        f'<cbc:InvoiceTypeCode listID="0101">{d.kind}</cbc:InvoiceTypeCode>{notes}<cbc:DocumentCurrencyCode>PEN</cbc:DocumentCurrencyCode>'
+        f'{type_code}{notes}<cbc:DocumentCurrencyCode>PEN</cbc:DocumentCurrencyCode>{modifies}'
         f'<cac:Signature><cbc:ID>{iss.ruc}</cbc:ID><cac:SignatoryParty><cac:PartyIdentification><cbc:ID>{iss.ruc}</cbc:ID></cac:PartyIdentification>'
         f'<cac:PartyName><cbc:Name>{_t(iss.name)}</cbc:Name></cac:PartyName></cac:SignatoryParty><cac:DigitalSignatureAttachment>'
         '<cac:ExternalReference><cbc:URI>#SignatureGnsis</cbc:URI></cac:ExternalReference></cac:DigitalSignatureAttachment></cac:Signature>'
@@ -334,9 +344,9 @@ def build_xml(d) -> bytes:
         f'<cac:AccountingCustomerParty><cac:Party><cac:PartyIdentification><cbc:ID schemeID="{d.client_doc_type}">{_t(d.client_doc)}</cbc:ID></cac:PartyIdentification>'
         f'<cac:PartyLegalEntity><cbc:RegistrationName>{_t(d.client_name)}</cbc:RegistrationName>{cus_address}</cac:PartyLegalEntity></cac:Party></cac:AccountingCustomerParty>'
         f'{terms}{_tax_total(base, d.igv, d.igv_mode)}'
-        f'<cac:LegalMonetaryTotal><cbc:LineExtensionAmount currencyID="PEN">{base}</cbc:LineExtensionAmount>'
-        f'<cbc:TaxInclusiveAmount currencyID="PEN">{d.total}</cbc:TaxInclusiveAmount><cbc:PayableAmount currencyID="PEN">{d.total}</cbc:PayableAmount></cac:LegalMonetaryTotal>'
-        f'{lines}</Invoice>')
+        f'<cac:{total_tag}><cbc:LineExtensionAmount currencyID="PEN">{base}</cbc:LineExtensionAmount>'
+        f'<cbc:TaxInclusiveAmount currencyID="PEN">{d.total}</cbc:TaxInclusiveAmount><cbc:PayableAmount currencyID="PEN">{d.total}</cbc:PayableAmount></cac:{total_tag}>'
+        f'{lines}</{root}>')
     return xml.encode("utf-8")
 
 

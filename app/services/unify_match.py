@@ -4,7 +4,7 @@
    el importe es igual y la fecha cercana).
 2. Mismo DNI o RUC, y el importe exacto de uno o más productos de una sola venta, con 31 días de diferencia como máximo; gana la más cercana.
 
-Cada producto va con un solo comprobante. Las boletas anuladas con una nota de crédito por el total no cuentan. Se puede repetir
+Cada producto va con un solo comprobante. Las boletas anuladas con una nota de crédito (en Unify, por el total; o desde aquí) no cuentan. Se puede repetir
 cuando se quiera: solo cambia lo que haga falta y respeta lo que una persona marcó como «no corresponde».
 """
 
@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 
 from app.database import engine
 from app.models import Customer, EDocExternal, EDocExternalLine, InvUnit, InvUnitIdentifier, Sale, SaleDetail
+from app.services import edoc_notes
 
 SQL = "2026-12-28_cruce_unify.sql"
 SERIAL, AMOUNT = "S", "I"
@@ -46,7 +47,7 @@ def _tokens(text: str | None) -> set[str]:
 
 def _find(db: Session) -> dict[tuple[int, int], str]:
     """{(comprobante, producto vendido): regla}."""
-    docs = db.execute(select(X.id, X.issuer_id, X.kind, X.series, X.number, X.issue_date, X.client_doc, X.total, X.description, X.ref)).all()
+    docs = db.execute(select(X.id, X.issuer_id, X.kind, X.series, X.number, X.issue_date, X.client_doc, X.total, X.description, X.ref).where(edoc_notes.not_voided_external(X.id))).all()
     if not docs:
         return {}
     credit = {(d.issuer_id, m[1], int(m[2]), d.total) for d in docs if d.kind == "07" and (m := re.fullmatch(r"\s*(\w{4})-(\d+)\s*", d.ref or ""))}
@@ -130,6 +131,6 @@ def of_sale(db: Session, sale_id: int) -> list[tuple[EDocExternal, dict[int, int
         return []
     out: dict[int, tuple[EDocExternal, dict[int, int]]] = {}
     for d, ln, qty in db.execute(select(X, SaleDetail.id, SaleDetail.quantity).join(L, L.external_id == X.id).join(SaleDetail, SaleDetail.id == L.saledetail_id)
-                                 .where(SaleDetail.sale_id == sale_id, L.excluded.is_(False)).order_by(X.id)):
+                                 .where(SaleDetail.sale_id == sale_id, L.excluded.is_(False), edoc_notes.not_voided_external(X.id)).order_by(X.id)):
         out.setdefault(d.id, (d, {}))[1][ln] = qty
     return list(out.values())

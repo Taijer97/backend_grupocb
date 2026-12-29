@@ -583,7 +583,7 @@ def _edoc_match(term: str):
     series, _, num = term.strip().upper().rpartition("-")
     if not (num.isdigit() and len(num) < 9) or not tables_ready():
         return None
-    cond = [EDoc.environment == "PRODUCCION", EDoc.number == int(num)] + ([EDoc.series == series] if series else [])
+    cond = [EDoc.environment == "PRODUCCION", EDoc.kind.in_(("01", "03")), EDoc.number == int(num)] + ([EDoc.series == series] if series else [])
     return Sale.id.in_(select(EDoc.sale_id).where(*cond))
 
 
@@ -701,7 +701,7 @@ def _sale_rows(db: Session, stmt, joined: bool = False) -> dict[int, dict]:
     if electronic and tables_ready():
         docs: dict[int, dict] = {}
         for d in db.execute(select(EDoc.id, EDoc.sale_id, EDoc.issuer_id, EDoc.series, EDoc.number, EDoc.status)
-                            .where(EDoc.sale_id.in_(electronic), EDoc.environment == "PRODUCCION").order_by(EDoc.id)):
+                            .where(EDoc.sale_id.in_(electronic), EDoc.environment == "PRODUCCION", EDoc.kind.in_(("01", "03"))).order_by(EDoc.id)):
             docs.setdefault(d.sale_id, {})[d.issuer_id] = d
         for sale_id, by_issuer in docs.items():
             r, own = out[sale_id], sorted(by_issuer.values(), key=lambda d: d.id)
