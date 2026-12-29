@@ -486,6 +486,38 @@ def send_bill(*, ruc: str, kind: str, series: str, number: int, environment: str
         return Result(PENDING, None, f"No se obtuvo respuesta de SUNAT ({e}). Queda pendiente y se vuelve a intentar.")
 
 
+def send_summary(*, name: str, environment: str, xml: bytes, cred: Credentials) -> tuple[str | None, Result | None]:
+    """Envía una comunicación de baja o un resumen diario. Devuelve (ticket, None) o (None, qué pasó)."""
+    body = (f"<ser:sendSummary><fileName>{name}.zip</fileName><contentFile>{base64.b64encode(_zip(name, xml)).decode()}</contentFile></ser:sendSummary>")
+    try:
+        root = etree.fromstring(_post(URLS[environment], _soap(cred, body), "urn:sendSummary"), _parser())
+        if fault := _fault(root):
+            return None, fault
+        ticket = _text(root, "ticket")
+        return (ticket, None) if ticket else (None, Result(PENDING, None, "SUNAT respondió sin ticket. Se vuelve a intentar."))
+    except (OSError, ValueError, etree.XMLSyntaxError) as e:
+        return None, Result(PENDING, None, f"No se obtuvo respuesta de SUNAT ({e}). Se vuelve a intentar.")
+
+
+def ticket_status(*, ticket: str, environment: str, cred: Credentials) -> Result:
+    """Qué pasó con un envío que dio ticket. PENDIENTE: SUNAT aún no termina, o no se le pudo preguntar."""
+    body = f"<ser:getStatus><ticket>{escape(ticket)}</ticket></ser:getStatus>"
+    try:
+        root = etree.fromstring(_post(URLS[environment], _soap(cred, body), "urn:getStatus"), _parser())
+        if fault := _fault(root):
+            return Result(PENDING, fault.code, fault.message)
+        code, content = (_text(root, "statusCode") or "").lstrip("0") or "0", _text(root, "content")
+        if code == "98":
+            return Result(PENDING, code, "SUNAT todavía lo está procesando.")
+        if content:
+            return read_cdr(base64.b64decode(content))
+        if code == "0":
+            return Result(PENDING, code, "SUNAT respondió sin constancia. Se vuelve a consultar.")
+        return Result(ERROR, code, "SUNAT no pudo procesarlo.")
+    except (OSError, ValueError, etree.XMLSyntaxError, zipfile.BadZipFile) as e:
+        return Result(PENDING, None, f"No se obtuvo respuesta de SUNAT ({e}). Se vuelve a consultar.")
+
+
 def qr_text(d) -> str:
     return "|".join([d.issuer.ruc, d.kind, d.series, str(d.number), str(d.igv), str(d.total), f"{d.issued_at:%Y-%m-%d}",
                      d.client_doc_type, d.client_doc, d.digest or ""]) + "|"

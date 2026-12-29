@@ -4,7 +4,7 @@
   (services/unify_match.py); los de prueba no.
 - Se controlan todos los contratos o, si se define ``EDOC_CONTROL_FROM``, desde esa fecha; de uno anterior se muestra su estado
   solo si tiene comprobante.
-- Una boleta o factura anulada con una nota de crédito que SUNAT aceptó (anulación o error en el RUC) deja de contar: sus productos
+- Una boleta o factura anulada con una nota de crédito que SUNAT aceptó (anulación o error en el RUC), o dada de baja, deja de contar: sus productos
   se pueden emitir otra vez. Las devoluciones y descuentos no la quitan: la venta sí tuvo su comprobante.
 - La deuda refinanciada no lleva comprobante: un contrato que solo tiene eso queda sin estado.
 """

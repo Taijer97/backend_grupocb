@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session, aliased
 
 from app.database import engine
 from app.models import EDoc, EDocExternal, EDocNote
+from app.services import edoc_voids
 from app.services.edocs import ACCEPTED, BETA, BOLETA, CREDIT, DEBIT, EXONERADO, FACTURA, GRAVADO, OBSERVED, PROD, REJECTED, Item, Totals, compute
 
 SQL, SQL_EXTERNAL = "2026-12-28_notas_electronicas.sql", "2026-12-28_notas_sobre_unify.sql"
@@ -80,6 +81,7 @@ class NoteRow(BaseModel):
     total: Decimal
     status: str | None
     environment: str
+    void_status: str | None = None  # el estado de su baja, si se pidió
 
 
 class ReasonOut(BaseModel):
@@ -138,15 +140,15 @@ def external_ref(db: Session, x: EDocExternal) -> Ref:
 
 
 def _voiding(n):
-    return EDocNote.code.in_(VOIDS), n.kind == CREDIT, n.status.in_(VALID)
+    return EDocNote.code.in_(VOIDS), n.kind == CREDIT, n.status.in_(VALID), edoc_voids.standing(n.id)
 
 
 def not_voided():
-    """Condición sobre EDoc: no lo anuló una nota de crédito aceptada por SUNAT."""
+    """Condición sobre EDoc: no está dado de baja ni lo anuló una nota de crédito aceptada por SUNAT."""
     if not ready():
-        return true()
+        return edoc_voids.standing(EDoc.id)
     n = aliased(EDoc)
-    return ~exists(select(EDocNote.edoc_id).join(n, n.id == EDocNote.edoc_id).where(EDocNote.ref_id == EDoc.id, *_voiding(n)).correlate(EDoc))
+    return edoc_voids.standing(EDoc.id) & ~exists(select(EDocNote.edoc_id).join(n, n.id == EDocNote.edoc_id).where(EDocNote.ref_id == EDoc.id, *_voiding(n)).correlate(EDoc))
 
 
 def not_voided_external(column):
@@ -157,17 +159,21 @@ def not_voided_external(column):
 
 
 def of_docs(db: Session, ids: list[int], external: bool = False) -> dict[int, list[tuple[EDoc, EDocNote]]]:
-    """Las notas de cada comprobante, de la más antigua a la más nueva."""
+    """Las notas de cada comprobante, de la más antigua a la más nueva, con ``void_status``: el estado de su baja, si se pidió."""
     out: dict[int, list[tuple[EDoc, EDocNote]]] = {}
     if ids and ready():
         key = EDocNote.external_id if external else EDocNote.ref_id
         for d, n, ref in db.execute(select(EDoc, EDocNote, key).join(EDocNote, EDocNote.edoc_id == EDoc.id).where(key.in_(ids)).order_by(EDoc.id)):
             out.setdefault(ref, []).append((d, n))
+        voids = edoc_voids.of_docs(db, [d.id for pairs in out.values() for d, _ in pairs])
+        for pairs in out.values():
+            for d, _ in pairs:
+                d.void_status = voids[d.id].status if d.id in voids else None  # una nota dada de baja ya no cuenta
     return out
 
 
 def voided_by(notes: list[tuple[EDoc, EDocNote]], external: bool = False) -> str | None:
-    return next((d.label for d, n in notes if d.kind == CREDIT and n.code in VOIDS and d.status in VALID and (not external or d.environment == PROD)), None)
+    return next((d.label for d, n in notes if d.kind == CREDIT and n.code in VOIDS and d.status in VALID and d.void_status != ACCEPTED and (not external or d.environment == PROD)), None)
 
 
 def scope_of(ref: Ref, r: Reason) -> str:
@@ -177,7 +183,7 @@ def scope_of(ref: Ref, r: Reason) -> str:
 def summary(ref: Ref, allowed: bool = True) -> NotesOut:
     credit, _ = left(ref)
     rows = [NoteRow(source="UNIFY", id=x.id, kind=x.kind, label=x.label, code_label=None, total=x.total, status=None, environment=PROD) for x in ref.unify_notes]
-    rows += [NoteRow(code_label=REASONS[d.kind][n.code].label, **{k: getattr(d, k) for k in ("id", "kind", "label", "total", "status", "environment")}) for d, n in ref.notes]
+    rows += [NoteRow(code_label=REASONS[d.kind][n.code].label, **{k: getattr(d, k) for k in ("id", "kind", "label", "total", "status", "environment", "void_status")}) for d, n in ref.notes]
     can = ready() and allowed and credit > 0 and ref.kind in (BOLETA, FACTURA)
     return NotesOut(voided_by=voided_by(ref.notes, ref.external), notes=rows, credit_left=credit, reasons=[
         ReasonOut(kind=k, code=c, label=r.label, scope=scope_of(ref, r)) for k, group in REASONS.items() for c, r in group.items()
@@ -189,7 +195,7 @@ def left(ref: Ref) -> tuple[Decimal, list[int]]:
     qty = [i["quantity"] for i in ref.rows]
     total = ref.total - sum((Decimal(x.total) for x in ref.unify_notes if x.kind == CREDIT), Decimal(0))
     for d, _ in ref.notes:
-        if d.kind == CREDIT and d.status != REJECTED:
+        if d.kind == CREDIT and d.status != REJECTED and d.void_status != ACCEPTED:
             total -= Decimal(d.total)
             for i in json.loads(d.items_json):
                 if i.get("src") is not None:

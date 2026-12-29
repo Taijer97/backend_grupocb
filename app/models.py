@@ -1396,6 +1396,37 @@ class EDocNote(Base):
     reason: Mapped[str] = mapped_column(String(250))
 
 
+class EDocVoid(Base):
+    """Baja de un comprobante ante SUNAT (services/edoc_voids.py). Solo ACEPTADO lo deja sin efecto."""
+
+    __tablename__ = "edoc_void"
+    __table_args__ = (UniqueConstraint("id_issuer", "environment", "kind", "day", "number", name="uq_edoc_void_number"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    edoc_id: Mapped[int] = mapped_column("id_edoc", ForeignKey("edoc.id", ondelete="CASCADE"), index=True)
+    issuer_id: Mapped[int] = mapped_column("id_issuer", ForeignKey("edoc_issuer.id"))
+    environment: Mapped[str] = mapped_column(String(16))
+    kind: Mapped[str] = mapped_column(String(2))  # RA comunicación de baja, RC resumen diario
+    day: Mapped[date_] = mapped_column(Date)
+    number: Mapped[int] = mapped_column(Integer)
+    reason: Mapped[str] = mapped_column(String(100))
+    status: Mapped[str] = mapped_column(String(16))  # PENDIENTE, ENVIANDO, PROCESO (hay ticket), ACEPTADO, RECHAZADO, ERROR
+    ticket: Mapped[str | None] = mapped_column(String(64))
+    sunat_code: Mapped[str | None] = mapped_column(String(8))
+    sunat_message: Mapped[str | None] = mapped_column(Text)
+    xml: Mapped[str] = mapped_column(Text)
+    cdr: Mapped[str | None] = mapped_column(Text)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime)
+    add_by: Mapped[str | None] = mapped_column(String(128))
+    add_time: Mapped[datetime] = mapped_column(DateTime)
+
+    issuer: Mapped[EDocIssuer] = relationship()
+
+    @property
+    def label(self) -> str:
+        return f"{self.kind}-{self.day:%Y%m%d}-{self.number}"
+
+
 class EDocExternal(Base):
     """Comprobante emitido en Unify, importado de su reporte en Excel. Cuenta como emitido en el contrato (ver EDocExternalLine)."""
 

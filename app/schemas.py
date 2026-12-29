@@ -501,6 +501,7 @@ class SaleSummaryOut(BaseModel):
     add_time: datetime | None = None
     edoc_id: int | None = None  # comprobante electrónico de la venta
     edoc_status: str | None = None
+    edoc_voided: bool = False  # anulado con nota de crédito o dado de baja
 
 
 class SaleOut(SaleSummaryOut):

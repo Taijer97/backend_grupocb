@@ -8,12 +8,13 @@
 - En BETA no cambia el registro de ventas; desde el detalle de una venta se emiten comprobantes de prueba.
 - De un contrato se emite una boleta por sus productos; la deuda refinanciada no entra (ya tuvo su comprobante).
 - Una nota de crédito o débito modifica una boleta o factura que SUNAT ya aceptó (services/edoc_notes.py), o una importada de Unify; no cambia la venta.
-- Falta: comunicación de baja.
+- Uno emitido por error se da de baja dentro de los 7 días (services/edoc_voids.py).
 """
 
 import asyncio
 import json
 import logging
+import time as clock
 from dataclasses import asdict
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -29,14 +30,14 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app import audit
 from app.database import SessionLocal, engine, get_db
-from app.models import EDoc, EDocExternal, EDocExternalLine, EDocIssuer, EDocNote, EDocPoint, EDocWarehouse, Employee, InvUnit, InvUnitIdentifier, OrgLocation, Product, Sale, SaleDetail, Store, StoreEstablishmentLink, UnitTrackingTemplateLine
+from app.models import EDoc, EDocExternal, EDocExternalLine, EDocIssuer, EDocNote, EDocPoint, EDocVoid, EDocWarehouse, Employee, InvUnit, InvUnitIdentifier, OrgLocation, Product, Sale, SaleDetail, Store, StoreEstablishmentLink, UnitTrackingTemplateLine
 from app.permissions import UI, user_perms
 from app.realtime import realtime
 from app.routers import edocs_external
 from app.schemas import ApiList, ApiResponse
 from app.security import get_current_user
 from app.services import edocs as svc
-from app.services import edoc_notes, emission, origin, unify_match
+from app.services import edoc_notes, edoc_voids, emission, origin, unify_match
 from app.services.edocs import BETA, BOLETA, ERROR, FACTURA, KIND_LABEL, OFF, PENDING, PROD, REJECTED, SENDING
 from app.store_scope import check_store, store_scope
 
@@ -44,6 +45,7 @@ log = logging.getLogger("gnsis.edocs")
 router = APIRouter(prefix="/edocs", tags=["emisión electrónica"], dependencies=[Depends(get_current_user)])
 STUCK = timedelta(minutes=3)  # un envío que quedó «ENVIANDO» (se reinició el servidor) se puede volver a tomar
 RETRY_SECONDS = 600
+VOID_WAIT, VOID_TRIES = 3, 6  # al pedir una baja se consulta su ticket unas cuantas veces; después sigue el reintento
 
 _ready = False
 
@@ -149,6 +151,7 @@ class EDocRow(BaseModel):
     attempts: int
     add_by: str | None
     voided_by: str | None = None  # nota de crédito que lo anuló
+    void_status: str | None = None  # el estado de su baja ante SUNAT, si se pidió
 
 
 class NoteOf(BaseModel):
@@ -162,6 +165,20 @@ class NoteOf(BaseModel):
     code: str
     code_label: str
     reason: str
+
+
+class VoidOut(BaseModel):
+    """La baja de un comprobante."""
+
+    label: str
+    name: str
+    reason: str
+    status: str
+    sunat_code: str | None
+    sunat_message: str | None
+    has_cdr: bool
+    add_by: str | None
+    add_time: datetime
 
 
 class ItemOut(BaseModel):
@@ -193,6 +210,9 @@ class EDocOut(EDocRow):
     notes: list[edoc_notes.NoteRow] = []
     reasons: list[edoc_notes.ReasonOut] = []  # motivos de las notas que se pueden emitir ahora; vacío si no se puede
     credit_left: Decimal = Decimal(0)
+    void: VoidOut | None = None
+    void_until: date | None = None  # hasta cuándo se puede dar de baja
+    void_block: str | None = None  # por qué no se puede; None si se puede
 
 
 class PartOut(BaseModel):
@@ -250,6 +270,14 @@ def _full(db: Session, d: EDoc) -> EDocOut:
         ref = _note_source(db, n)
         extra["note"] = NoteOf(ref_id=ref.id, ref_external=ref.external, ref_kind=ref.kind, ref_label=ref.label, ref_date=ref.issued, code=n.code,
                                code_label=edoc_notes.REASONS[d.kind][n.code].label, reason=n.reason)
+    if d.status in edoc_notes.VALID and edoc_voids.ready():
+        v = edoc_voids.of_docs(db, [d.id]).get(d.id)
+        extra |= {"void_until": edoc_voids.deadline(d), "void_block": _void_block(db, d, v)}
+        if v:
+            extra |= {"void_status": v.status, "void": VoidOut(name=edoc_voids.NAMES[v.kind], has_cdr=bool(v.cdr), **{k: getattr(v, k) for k in (
+                "label", "reason", "status", "sunat_code", "sunat_message", "add_by", "add_time")})}
+            if v.status not in edoc_voids.FAILED:
+                extra["reasons"] = []
     return EDocOut(**_row(d, _store_name(db, d.store_id)), **extra, trade_name=d.issuer.trade_name, fiscal_address=d.issuer.address, address=d.point.address,
                    client_doc_type=d.client_doc_type, client_address=d.client_address, igv_mode=d.igv_mode, taxable=d.taxable, exempt=d.exempt,
                    igv=d.igv, items=[ItemOut(left=left, **{k: i[k] for k in ItemOut.model_fields if k != "left"}) for i, left in zip(rows, qty_left)],
@@ -403,6 +431,57 @@ def deliver(doc_id: int) -> None:
                         link=f"/emision/comprobantes{f'?venta={sale_id}' if sale_id else ''}", tone="warn")
 
 
+def process_void(void_id: int, tries: int = 1) -> None:
+    """Envía una baja a SUNAT o, si ya hay ticket, pregunta cómo terminó. Se puede llamar desde varios procesos."""
+    V, now = EDocVoid, svc.now_pe()
+    with SessionLocal() as db:
+        db.execute(update(V).where(V.id == void_id, V.status == SENDING, V.sent_at < now - STUCK).values(status=PENDING))
+        taken = db.execute(update(V).where(V.id == void_id, V.status == PENDING).values(status=SENDING, sent_at=now).execution_options(synchronize_session=False)).rowcount
+        db.commit()
+        v = db.scalar(select(V).where(V.id == void_id).options(joinedload(V.issuer)))
+        if v is None or not taken and v.status != edoc_voids.WAITING:
+            return
+        ruc, env, label, ticket, xml, edoc_id = v.issuer.ruc, v.environment, v.label, v.ticket, v.xml.encode("utf-8"), v.edoc_id
+        db.commit()  # suelta la conexión mientras SUNAT responde
+
+        def save(**values) -> None:
+            db.execute(update(V).where(V.id == void_id, V.status == (SENDING if taken else edoc_voids.WAITING)).values(**values).execution_options(synchronize_session=False))
+            db.commit()
+            realtime.invalidate(["edocs", "sale", "sales", "credits", "credit"])
+        r = None
+        try:
+            cred = svc.credentials(ruc, env)
+            if taken:
+                ticket, r = svc.send_summary(name=f"{ruc}-{label}", environment=env, xml=xml, cred=cred)
+                if r is None:
+                    save(status=edoc_voids.WAITING, ticket=ticket, sunat_code=None, sunat_message="Lo recibió y lo está procesando.")
+                    taken = 0
+            if r is None:
+                for n in range(tries):
+                    clock.sleep(VOID_WAIT if tries > 1 else 0)  # SUNAT suele tardar unos segundos
+                    r = svc.ticket_status(ticket=ticket, environment=env, cred=cred)
+                    if r.status != PENDING:
+                        break
+        except svc.EDocError as e:
+            r = svc.Result(PENDING, None, str(e))
+        except Exception:  # noqa: BLE001 — que nunca quede a medias
+            log.exception("Error al enviar la baja %s", void_id)
+            r = svc.Result(PENDING, None, "Error interno al enviarla. Se vuelve a intentar.")
+        state = {svc.OBSERVED: svc.ACCEPTED, PENDING: PENDING if taken else edoc_voids.WAITING}.get(r.status, r.status)
+        save(status=state, sunat_code=r.code, sunat_message=r.message[:4000], **({"cdr": r.cdr.decode("utf-8", "replace")} if r.cdr else {}))
+        if env == PROD and state in edoc_voids.FAILED:
+            d = db.get(EDoc, edoc_id)
+            realtime.notify("SUNAT no aceptó una baja", f"{KIND_LABEL[d.kind]} {d.label}: {r.message[:160]}", screens=[UI["comprobantes"]], link="/emision/comprobantes", tone="warn")
+
+
+def pending_voids() -> list[int]:
+    if not edoc_voids.ready():
+        return []
+    with SessionLocal() as db:
+        return list(db.scalars(select(EDocVoid.id).where(EDocVoid.environment == PROD, EDocVoid.status.in_([PENDING, SENDING, edoc_voids.WAITING]),
+                                                         EDocVoid.add_time < svc.now_pe() - STUCK).order_by(EDocVoid.id).limit(50)))
+
+
 async def retry_loop() -> None:
     """Reintenta los comprobantes de producción que SUNAT todavía no respondió."""
     def pending() -> list[int]:
@@ -418,6 +497,8 @@ async def retry_loop() -> None:
         try:
             for i in await asyncio.to_thread(pending):
                 await asyncio.to_thread(deliver, i)
+            for i in await asyncio.to_thread(pending_voids):
+                await asyncio.to_thread(process_void, i)
         except Exception:  # noqa: BLE001
             log.exception("No se pudieron reintentar los comprobantes pendientes")
 
@@ -653,9 +734,9 @@ def list_edocs(q: str | None = None, state: str | None = Query(None, max_length=
                           .offset((page - 1) * take).limit(take)).all()
     out: dict[tuple[int, int], EDocRow] = {}
     if ids := [i for own, i in page_ids if own]:
-        notes = edoc_notes.of_docs(db, ids)
+        notes, voids = edoc_notes.of_docs(db, ids), edoc_voids.of_docs(db, ids)
         for d, s in db.execute(select(EDoc, Store.name).outerjoin(Store, Store.id == EDoc.store_id).where(EDoc.id.in_(ids)).options(joinedload(EDoc.issuer))):
-            out[1, d.id] = EDocRow(**_row(d, s), voided_by=edoc_notes.voided_by(notes.get(d.id, [])))
+            out[1, d.id] = EDocRow(**_row(d, s), voided_by=edoc_notes.voided_by(notes.get(d.id, [])), void_status=voids[d.id].status if d.id in voids else None)
     if ids := [i for own, i in page_ids if not own]:
         notes = edoc_notes.of_docs(db, ids, external=True)
         for x in db.scalars(select(X).where(X.id.in_(ids)).options(joinedload(X.issuer))):
@@ -907,6 +988,8 @@ def add_note(doc_id: int, body: NoteIn, tasks: BackgroundTasks, db: Session = De
     # Bloqueado hasta el commit: dos notas a la vez no acreditan lo mismo dos veces
     db.execute(select(EDoc.id).where(EDoc.id == d.id).with_for_update())
     db.refresh(d)
+    if (v := edoc_voids.of_docs(db, [d.id]).get(d.id)) and v.status not in edoc_voids.FAILED:
+        raise HTTPException(status.HTTP_409_CONFLICT, f"{d.label} está dado de baja o en proceso de baja: no se le puede emitir una nota")
     if d.status not in edoc_notes.VALID:
         raise HTTPException(status.HTTP_409_CONFLICT, f"SUNAT todavía no aceptó {d.label}: no se le puede emitir una nota")
     if d.environment == PROD and d.issuer.environment != PROD:
@@ -972,6 +1055,96 @@ def _issue_note(db: Session, tasks: BackgroundTasks, user: Employee, ref: edoc_n
     return ApiResponse(data=_full(db, d))
 
 
+def _void_block(db: Session, d: EDoc, last: EDocVoid | None) -> str | None:
+    """Por qué no se puede dar de baja un comprobante aceptado; None si se puede."""
+    if last and last.status == svc.ACCEPTED:
+        return "Ya está dado de baja."
+    if last and last.status not in edoc_voids.FAILED:
+        return "Ya se pidió su baja: falta la respuesta de SUNAT."
+    if svc.now_pe().date() > edoc_voids.deadline(d):
+        return f"Pasaron los {edoc_voids.DAYS} días para darlo de baja." + (" Para anularlo, emite una nota de crédito." if d.kind in (BOLETA, FACTURA) else "")
+    if d.kind in (BOLETA, FACTURA):
+        if n := next((n for n, _ in edoc_notes.of_docs(db, [d.id]).get(d.id, []) if n.status != REJECTED and n.void_status != svc.ACCEPTED), None):
+            return f"Tiene la {KIND_LABEL[n.kind].lower()} {n.label}: solo se puede dar de baja si antes se da de baja la nota."
+    elif edoc_notes.ready() and (n := db.get(EDocNote, d.id)) and n.code in edoc_notes.VOIDS and d.sale_id is not None:
+        # La nota había liberado los productos: si ya se emitieron otra vez, quedarían con dos comprobantes
+        if again := db.scalar(select(EDoc).where(EDoc.sale_id == d.sale_id, EDoc.environment == d.environment, EDoc.kind.in_((BOLETA, FACTURA)), EDoc.id > d.id,
+                                                 EDoc.issuer_id == d.issuer_id, EDoc.status != REJECTED, edoc_notes.not_voided()).limit(1)):
+            return f"Después de esta nota se emitió {again.label} por la misma venta: ya no se puede dar de baja."
+    return None
+
+
+class VoidIn(BaseModel):
+    reason: str = Field(min_length=3, max_length=100)
+
+    @field_validator("reason", mode="before")
+    @classmethod
+    def _tidy(cls, v):
+        return _one_line(v) if isinstance(v, str) else v
+
+
+@router.post("/{doc_id}/void", response_model=ApiResponse[EDocOut], status_code=201)
+def void_doc(doc_id: int, body: VoidIn, tasks: BackgroundTasks, db: Session = Depends(get_db), user: Employee = Depends(get_current_user),
+             scope: int | None = Depends(store_scope)):
+    """Pide a SUNAT la baja de un comprobante aceptado que no se entregó al cliente. La venta no cambia."""
+    d = _get(db, doc_id, scope)
+    if not edoc_voids.ready():
+        raise HTTPException(status.HTTP_409_CONFLICT, f"Falta ejecutar sql/{edoc_voids.SQL} en la base de datos.")
+    note = db.get(EDocNote, d.id) if d.kind not in (BOLETA, FACTURA) else None
+    source = _note_source(db, note) if note else None
+    # Bloqueados hasta el commit: dos personas no piden la misma baja ni, a la vez, una nota; y la numeración del día no se repite
+    db.execute(select(EDoc.id).where(EDoc.id.in_([d.id, *([source.id] if source and not source.external else [])])).with_for_update())
+    db.execute(select(EDocIssuer.id).where(EDocIssuer.id == d.issuer_id).with_for_update())
+    db.refresh(d)
+    if d.status not in edoc_notes.VALID:
+        raise HTTPException(status.HTTP_409_CONFLICT, f"SUNAT no aceptó {d.label}: no hace falta darlo de baja")
+    if d.environment == PROD and d.issuer.environment != PROD:
+        raise bad(f"{d.issuer.name} no tiene activada la emisión en producción")
+    if block := _void_block(db, d, edoc_voids.of_docs(db, [d.id]).get(d.id)):
+        raise HTTPException(status.HTTP_409_CONFLICT, block)
+    now, kind = svc.now_pe(), edoc_voids.SUMMARY if BOLETA in (d.kind, source.kind if source else None) else edoc_voids.NOTICE
+    V = EDocVoid
+    last = db.scalar(select(func.max(V.number)).where(V.issuer_id == d.issuer_id, V.environment == d.environment, V.kind == kind, V.day == now.date())) or 0
+    v = V(edoc_id=d.id, issuer=d.issuer, environment=d.environment, kind=kind, day=now.date(), number=last + 1, reason=body.reason, status=PENDING,
+          xml="", add_by=user.fullname, add_time=now)
+    try:
+        xml, _ = svc.sign(edoc_voids.build_xml(v, d, (source.kind, f"{source.series}-{source.number}") if source else None), svc.credentials(d.issuer.ruc, d.environment))
+    except svc.EDocError as e:
+        raise bad(str(e)) from None
+    v.xml = xml.decode("utf-8")
+    db.add(v)
+    audit.note("edoc", d.id, {"baja": [None, f"{KIND_LABEL[d.kind]} {d.label} · S/ {d.total} · {v.label}"], "motivo": [None, body.reason]})
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status.HTTP_409_CONFLICT, "Otra persona pidió una baja al mismo tiempo. Vuelve a intentarlo.") from None
+    tasks.add_task(process_void, v.id, VOID_TRIES)
+    return ApiResponse(data=_full(db, d))
+
+
+@router.post("/{doc_id}/void/check", response_model=ApiResponse[EDocOut])
+def check_void(doc_id: int, db: Session = Depends(get_db), scope: int | None = Depends(store_scope)):
+    """Pregunta a SUNAT cómo va la baja, o la vuelve a enviar si no llegó."""
+    d = _get(db, doc_id, scope)
+    v = edoc_voids.of_docs(db, [doc_id]).get(doc_id)
+    if v is None or v.status == svc.ACCEPTED or v.status in edoc_voids.FAILED:
+        raise HTTPException(status.HTTP_409_CONFLICT, f"{d.label} no tiene una baja en proceso")
+    process_void(v.id)
+    db.expire_all()
+    return ApiResponse(data=_full(db, _get(db, doc_id, scope)))
+
+
+@router.get("/{doc_id}/void.xml")
+def download_void(doc_id: int, db: Session = Depends(get_db), scope: int | None = Depends(store_scope)):
+    """La constancia de SUNAT de la baja."""
+    d = _get(db, doc_id, scope)
+    v = edoc_voids.of_docs(db, [doc_id]).get(doc_id)
+    if v is None or not v.cdr:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "SUNAT todavía no devolvió la constancia de la baja")
+    return Response(v.cdr.encode("utf-8"), media_type="application/xml", headers={"Content-Disposition": f'attachment; filename="R-{d.issuer.ruc}-{v.label}.xml"'})
+
+
 def _note_source(db: Session, n: EDocNote) -> edoc_notes.Ref:
     if n.external_id is not None:
         return edoc_notes.external_ref(db, db.get(EDocExternal, n.external_id))
@@ -992,6 +1165,8 @@ def delete_test(doc_id: int, db: Session = Depends(get_db), scope: int | None = 
         raise HTTPException(status.HTTP_409_CONFLICT, f"Elimina primero su {KIND_LABEL[notes[-1][0].kind].lower()} {notes[-1][0].label}")
     if edoc_notes.ready():
         db.execute(delete(EDocNote).where(EDocNote.edoc_id == doc_id))  # si es una nota; se deshace si el borrado de abajo no procede
+    if edoc_voids.ready():
+        db.execute(delete(EDocVoid).where(EDocVoid.edoc_id == doc_id))
     # Con las condiciones en el propio borrado: si en este instante se empieza a enviar, no se borra
     gone = db.execute(delete(EDoc).where(EDoc.id == doc_id, EDoc.environment == BETA, EDoc.status != SENDING)
                       .execution_options(synchronize_session=False)).rowcount

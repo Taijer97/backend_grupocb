@@ -19,7 +19,7 @@ from app.schemas import (
 )
 from app.security import get_current_user
 from app.config import get_settings
-from app.services import emission
+from app.services import edoc_notes, emission
 from app.services.deletions import pending_out
 from app.services.credits import (
     credit_aggregates, debt_expr, installment_rows, overdue_exists, sort_aggregates, status_of, with_aggregates,
@@ -700,14 +700,14 @@ def _sale_rows(db: Session, stmt, joined: bool = False) -> dict[int, dict]:
     electronic = [i for i, r in out.items() if r["number"] == NO_NUMBER and r["voucher_type"] != "C"]
     if electronic and tables_ready():
         docs: dict[int, dict] = {}
-        for d in db.execute(select(EDoc.id, EDoc.sale_id, EDoc.issuer_id, EDoc.series, EDoc.number, EDoc.status)
+        for d in db.execute(select(EDoc.id, EDoc.sale_id, EDoc.issuer_id, EDoc.series, EDoc.number, EDoc.status, edoc_notes.not_voided().label("standing"))
                             .where(EDoc.sale_id.in_(electronic), EDoc.environment == "PRODUCCION", EDoc.kind.in_(("01", "03"))).order_by(EDoc.id)):
             docs.setdefault(d.sale_id, {})[d.issuer_id] = d
         for sale_id, by_issuer in docs.items():
             r, own = out[sale_id], sorted(by_issuer.values(), key=lambda d: d.id)
             label = " y ".join(f"{d.series}-{d.number:06d}" for d in own)
             worst = min(own, key=lambda d: EDOC_ATTENTION.index(d.status))  # el que necesita atención, si hay alguno
-            r.update(number=label, voucher=f"{VOUCHER_TYPES[r['voucher_type']]} {label}", edoc_id=worst.id, edoc_status=worst.status)
+            r.update(number=label, voucher=f"{VOUCHER_TYPES[r['voucher_type']]} {label}", edoc_id=worst.id, edoc_status=worst.status, edoc_voided=not all(d.standing for d in own))
     return out
 
 

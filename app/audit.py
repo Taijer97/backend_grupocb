@@ -54,6 +54,8 @@ TITLES = {
     ("POST", "/api/edocs/emit"): ("add", "Emitió un comprobante electrónico"),
     ("POST", "/api/edocs/{id}/send"): ("edit", "Envió un comprobante a SUNAT"),
     ("POST", "/api/edocs/{id}/notes"): ("add", "Emitió una nota de crédito o débito"),
+    ("POST", "/api/edocs/{id}/void"): ("delete", "Dio de baja un comprobante ante SUNAT"),
+    ("POST", "/api/edocs/{id}/void/check"): ("edit", "Consultó la baja de un comprobante"),
     ("DELETE", "/api/edocs/{id}"): ("delete", "Eliminó un comprobante de prueba"),
     ("POST", "/api/edocs/external/import"): ("add", "Importó comprobantes de Unify"),
     ("POST", "/api/edocs/external/{id}/notes"): ("add", "Emitió una nota de crédito o débito"),

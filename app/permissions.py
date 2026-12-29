@@ -132,6 +132,8 @@ RULES: dict[tuple[str, str], tuple[tuple[int, ...], str]] = {
     ("POST", "/api/edocs/emit"): ((UI["boleta"], UI["factura"]), "add"),
     ("POST", "/api/edocs/{doc_id}/send"): ((UI["boleta"], UI["factura"], UI["comprobantes"]), "add"),
     ("POST", "/api/edocs/{doc_id}/notes"): ((UI["comprobantes"],), "add"),
+    ("POST", "/api/edocs/{doc_id}/void"): ((UI["comprobantes"],), "delete"),
+    ("POST", "/api/edocs/{doc_id}/void/check"): ((UI["comprobantes"],), "delete"),
     ("DELETE", "/api/edocs/{doc_id}"): ((UI["comprobantes"],), "delete"),  # solo los de prueba
     ("POST", "/api/edocs/external/preview"): ((UI["comprobantes"],), "add"),
     ("POST", "/api/edocs/external/import"): ((UI["comprobantes"],), "add"),
@@ -294,6 +296,7 @@ READS: dict[str, tuple[str, ...]] = {
     "/api/edocs/sale/{sale_id}/split": ("comprobantes", "boleta", "factura", "ventas"),
     "/api/edocs/config": ("emision_config",),
     "/api/edocs/{doc_id}": ("comprobantes", "boleta", "factura", "ventas"),
+    "/api/edocs/{doc_id}/void.xml": ("comprobantes",),
     "/api/edocs/{doc_id}/file.xml": ("comprobantes", "boleta", "factura"),
     "/api/collections/pending": ("procesar_pagos", "rep_por_cobrar"),
     "/api/collections/report.xlsx": ("rep_por_cobrar",),
