@@ -291,6 +291,17 @@ def _tax_total(base: Decimal, igv: Decimal, mode: str, line: bool = False) -> st
             f'<cbc:TaxTypeCode>{kind}</cbc:TaxTypeCode></cac:TaxScheme></cac:TaxCategory></cac:TaxSubtotal></cac:TaxTotal>')
 
 
+def _payment_terms(rows) -> str:
+    """Forma de pago de una factura. ``rows``: sus cuotas (fecha y monto); vacío es al contado."""
+    def term(what: str, extra: str = "") -> str:
+        return f"<cac:PaymentTerms><cbc:ID>FormaPago</cbc:ID><cbc:PaymentMeansID>{what}</cbc:PaymentMeansID>{extra}</cac:PaymentTerms>"
+    if not rows:
+        return term("Contado")
+    money = '<cbc:Amount currencyID="PEN">{:.2f}</cbc:Amount>'.format
+    return term("Credito", money(sum(r.amount for r in rows))) + "".join(
+        term(f"Cuota{n:03d}", f"{money(r.amount)}<cbc:PaymentDueDate>{r.date:%Y-%m-%d}</cbc:PaymentDueDate>") for n, r in enumerate(rows, 1))
+
+
 def build_xml(d) -> bytes:
     """XML sin firmar del comprobante ``d`` (models.EDoc, con ``issuer``, ``point`` e ``items`` ya cargados)."""
     iss, pt = d.issuer, d.point
@@ -316,8 +327,7 @@ def build_xml(d) -> bytes:
                 f'<cbc:Description>{_t(d.note.reason, 250)}</cbc:Description></cac:DiscrepancyResponse><cac:BillingReference><cac:InvoiceDocumentReference>'
                 f'<cbc:ID>{d.note.ref}</cbc:ID><cbc:DocumentTypeCode>{d.note.ref_kind}</cbc:DocumentTypeCode></cac:InvoiceDocumentReference></cac:BillingReference>'
                 ) if is_note else ""
-    terms = ("<cac:PaymentTerms><cbc:ID>FormaPago</cbc:ID><cbc:PaymentMeansID>Contado</cbc:PaymentMeansID></cac:PaymentTerms>"
-             if d.kind == FACTURA else "")
+    terms = _payment_terms(d.terms) if d.kind == FACTURA else ""
     lines = ""
     for i, it in enumerate(d.items, 1):
         unit = (it.base / it.quantity).quantize(Decimal("0.0000000001"), ROUND_HALF_UP)

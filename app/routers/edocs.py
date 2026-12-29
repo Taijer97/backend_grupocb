@@ -30,14 +30,14 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app import audit
 from app.database import SessionLocal, engine, get_db
-from app.models import EDoc, EDocExternal, EDocExternalLine, EDocIssuer, EDocNote, EDocPoint, EDocVoid, EDocWarehouse, Employee, InvUnit, InvUnitIdentifier, OrgLocation, Product, Sale, SaleDetail, Store, StoreEstablishmentLink, UnitTrackingTemplateLine
+from app.models import EDoc, EDocExternal, EDocExternalLine, EDocInstallment, EDocIssuer, EDocNote, EDocPoint, EDocVoid, EDocWarehouse, Employee, InvUnit, InvUnitIdentifier, OrgLocation, Product, Sale, SaleDetail, Store, StoreEstablishmentLink, UnitTrackingTemplateLine
 from app.permissions import UI, user_perms
 from app.realtime import realtime
 from app.routers import edocs_external
-from app.schemas import ApiList, ApiResponse
+from app.schemas import ApiList, ApiResponse, InstallmentIn
 from app.security import get_current_user
 from app.services import edocs as svc
-from app.services import edoc_notes, edoc_voids, emission, origin, unify_match
+from app.services import edoc_notes, edoc_voids, emission, origin, sale_terms, unify_match
 from app.services.edocs import BETA, BOLETA, ERROR, FACTURA, KIND_LABEL, OFF, PENDING, PROD, REJECTED, SENDING
 from app.store_scope import check_store, store_scope
 
@@ -210,6 +210,7 @@ class EDocOut(EDocRow):
     notes: list[edoc_notes.NoteRow] = []
     reasons: list[edoc_notes.ReasonOut] = []  # motivos de las notas que se pueden emitir ahora; vacío si no se puede
     credit_left: Decimal = Decimal(0)
+    installments: list[sale_terms.TermOut] = []  # factura al crédito: sus cuotas; vacío, al contado
     void: VoidOut | None = None
     void_until: date | None = None  # hasta cuándo se puede dar de baja
     void_block: str | None = None  # por qué no se puede; None si se puede
@@ -280,17 +281,25 @@ def _full(db: Session, d: EDoc) -> EDocOut:
                 extra["reasons"] = []
     return EDocOut(**_row(d, _store_name(db, d.store_id)), **extra, trade_name=d.issuer.trade_name, fiscal_address=d.issuer.address, address=d.point.address,
                    client_doc_type=d.client_doc_type, client_address=d.client_address, igv_mode=d.igv_mode, taxable=d.taxable, exempt=d.exempt,
-                   igv=d.igv, items=[ItemOut(left=left, **{k: i[k] for k in ItemOut.model_fields if k != "left"}) for i, left in zip(rows, qty_left)],
+                   igv=d.igv, installments=[sale_terms.TermOut(num=t.num, date=t.date, amount=t.amount) for t in (sale_terms.of_doc(db, d.id) if d.kind == FACTURA else [])],
+                   items=[ItemOut(left=left, **{k: i[k] for k in ItemOut.model_fields if k != "left"}) for i, left in zip(rows, qty_left)],
                    in_words=svc.in_words(d.total), digest=d.digest, qr_svg=svg, logo=svc.logo(d.issuer.ruc), has_cdr=bool(d.cdr))
 
 
 # ---------------------------------------------------------------- Emisión
-def _sign(d: EDoc, note: SimpleNamespace | None = None) -> None:
-    """``note``: solo en las notas; qué comprobante modifican y por qué."""
+def _terms(rows: list[InstallmentIn], total: Decimal, day: date) -> None:
+    try:
+        sale_terms.check(rows, total, day)
+    except sale_terms.TermsError as e:
+        raise bad(str(e)) from None
+
+
+def _sign(d: EDoc, note: SimpleNamespace | None = None, terms=()) -> None:
+    """``note``: solo en las notas; qué comprobante modifican y por qué. ``terms``: las cuotas de una factura al crédito."""
     items = [svc.Item(code=i["code"], description=i["description"], quantity=i["quantity"],
                       **{k: Decimal(i[k]) for k in ("price", "total", "base", "igv")}) for i in json.loads(d.items_json)]
     view = SimpleNamespace(**{k: getattr(d, k) for k in ("issuer", "point", "kind", "series", "number", "issued_at", "client_doc_type", "client_doc",
-                                                         "client_name", "client_address", "igv_mode", "taxable", "exempt", "igv", "total")}, items=items, note=note)
+                                                         "client_name", "client_address", "igv_mode", "taxable", "exempt", "igv", "total")}, items=items, note=note, terms=terms)
     try:
         xml, d.digest = svc.sign(svc.build_xml(view), svc.credentials(d.issuer.ruc, d.environment))
     except svc.EDocError as e:
@@ -374,9 +383,10 @@ def _next_number(db: Session, point: EDocPoint, env: str, kind: str, series: str
 
 def issue(db: Session, sale: Sale, lines: list[tuple[SaleDetail, int, list[int]]], point: EDocPoint, kind: str, user: Employee,
           client: tuple[str, str, str] | None = None, texts: dict[int, str] | None = None,
-          prices: dict[int, Decimal] | None = None) -> EDoc:
+          prices: dict[int, Decimal] | None = None, terms: list[InstallmentIn] = ()) -> EDoc:
     """Crea y firma el comprobante dentro de la transacción de quien llama (que hace el commit). ``lines``: (línea, cantidad, equipos).
-    Correcciones solo para el comprobante: ``client`` (documento, nombre, dirección) ``texts`` (línea → descripción) y ``prices`` (línea → precio)."""
+    Correcciones solo para el comprobante: ``client`` (documento, nombre, dirección) ``texts`` (línea → descripción) y ``prices`` (línea → precio).
+    ``terms``: las cuotas, si es una factura al crédito."""
     env = point.issuer.environment
     names = describe(db, [(ln, units) for ln, _, units in lines])
     items, totals = svc.compute([(ln.product.code or "", (texts or {}).get(ln.id) or name, qty, (prices or {}).get(ln.id, Decimal(ln.price or 0))) for (ln, qty, _), name in zip(lines, names)],
@@ -389,14 +399,16 @@ def issue(db: Session, sale: Sale, lines: list[tuple[SaleDetail, int, list[int]]
     series, start = ((point.ticket_series, point.ticket_start) if kind == BOLETA else (point.invoice_series, point.invoice_start))
     number = _next_number(db, point, env, kind, series, start)
     now = svc.now_pe()
+    _terms(terms, totals.total, now.date())
     d = EDoc(issuer=point.issuer, point=point, store_id=sale.store_id, sale_id=sale.id, environment=env, kind=kind, series=series, number=number,
              issued_at=now, client_doc_type=doc_type, client_doc=doc, client_name=name,
              client_address=address or None, igv_mode=point.igv_mode, taxable=totals.taxable, exempt=totals.exempt,
              igv=totals.igv, total=totals.total, items_json=json.dumps(rows, default=str, ensure_ascii=False),
              status=PENDING, attempts=0, add_by=user.fullname, add_time=now, digest="", xml="")
-    _sign(d)
+    _sign(d, terms=terms)
     db.add(d)
     db.flush()
+    db.add_all(EDocInstallment(edoc_id=d.id, num=n, date=r.date, amount=r.amount) for n, r in enumerate(terms, 1))
     return d
 
 
@@ -600,6 +612,7 @@ class EmitIn(BaseModel):
     descriptions: dict[int, Annotated[str, Field(min_length=1, max_length=500)]] = {}
     prices: dict[int, Annotated[Decimal, Field(gt=0, le=999_999, decimal_places=2)]] = {}
     price_reason: str = Field("", max_length=200)  # obligatorio si algún precio cambia
+    installments: list[InstallmentIn] = Field([], max_length=60)  # factura al crédito; vacío, al contado
 
     @field_validator("client_doc", "client_name", "client_address", mode="before")
     @classmethod
@@ -646,7 +659,16 @@ def emit(body: EmitIn, tasks: BackgroundTasks, db: Session = Depends(get_db), us
     reason = _one_line(body.price_reason)
     if prices and len(reason) < 3:
         raise bad("Escribe el motivo del cambio de precio")
-    d = issue(db, sale, [(by_id[p.key], p.quantity, p.units) for p in mine], point, kind, user, tuple(client.values()), body.descriptions, prices)
+    if body.installments and kind != FACTURA:
+        raise bad("Solo las facturas informan cuotas a SUNAT")
+    if kind == FACTURA and point.issuer.environment == PROD:  # la factura real dice lo mismo que la venta
+        owed, asked = (sum((r.amount for r in rows), Decimal(0)) for rows in (sale_terms.unpaid(db, sale.id, lock=True), body.installments))
+        if owed != asked:
+            raise bad(f"En la venta faltan cobrar S/ {owed:.2f}: las cuotas de la factura deben sumar ese monto" if owed
+                      else "La venta está registrada como pagada: la factura sale al contado")
+    d = issue(db, sale, [(by_id[p.key], p.quantity, p.units) for p in mine], point, kind, user, tuple(client.values()), body.descriptions, prices, body.installments)
+    if body.installments and d.environment == PROD:
+        sale_terms.save(db, sale.id, body.installments)  # si cambiaron las fechas, se cobra con las de la factura
     changed = {k: [before[k], v] for k, v in client.items() if v != before[k]}
     for p, old in zip(mine, describe(db, [(by_id[p.key], p.units) for p in mine])):
         new = body.descriptions.get(p.key)
@@ -654,6 +676,8 @@ def emit(body: EmitIn, tasks: BackgroundTasks, db: Session = Depends(get_db), us
             changed[f"descripción ({by_id[p.key].product.code or p.key})"] = [old, new]
     for k, v in prices.items():
         changed[f"precio ({by_id[k].product.code or k})"] = [str(by_id[k].price), str(v)]
+    if body.installments:
+        changed["forma de pago"] = [None, f"Al crédito, {len(body.installments)} cuota(s) por S/ {sum(i.amount for i in body.installments):.2f}"]
     if prices:
         changed["motivo del precio"] = [None, reason]
     audit.note("edoc", d.id, changed)  # quién corrigió qué, frente a lo que dice la venta
@@ -952,6 +976,7 @@ class SendIn(BaseModel):
     client_name: str | None = Field(None, max_length=255)
     client_address: str | None = Field(None, max_length=255)
     reason: str | None = Field(None, min_length=3, max_length=250)  # de una nota, su sustento
+    dates: list[date] | None = Field(None, max_length=60)  # de una factura al crédito, los nuevos vencimientos de sus cuotas
 
     @field_validator("reason", mode="before")
     @classmethod
@@ -1167,6 +1192,8 @@ def delete_test(doc_id: int, db: Session = Depends(get_db), scope: int | None = 
         db.execute(delete(EDocNote).where(EDocNote.edoc_id == doc_id))  # si es una nota; se deshace si el borrado de abajo no procede
     if edoc_voids.ready():
         db.execute(delete(EDocVoid).where(EDocVoid.edoc_id == doc_id))
+    if sale_terms.ready():
+        db.execute(delete(EDocInstallment).where(EDocInstallment.edoc_id == doc_id))
     # Con las condiciones en el propio borrado: si en este instante se empieza a enviar, no se borra
     gone = db.execute(delete(EDoc).where(EDoc.id == doc_id, EDoc.environment == BETA, EDoc.status != SENDING)
                       .execution_options(synchronize_session=False)).rowcount
@@ -1191,7 +1218,17 @@ def send(doc_id: int, body: SendIn, db: Session = Depends(get_db), scope: int | 
             d.client_doc_type, d.client_doc = _client(d.kind, body.client_doc or "", body.client_name, body.client_address, d.total)
             d.client_name, d.client_address = body.client_name.strip().upper(), (body.client_address or "").strip().upper() or None
         d.issued_at = svc.now_pe()
-        _sign(d, note)
+        terms = sale_terms.of_doc(db, d.id) if d.kind == FACTURA else []
+        if terms:
+            if body.dates and len(body.dates) == len(terms):
+                owed = sale_terms.unpaid(db, d.sale_id, lock=True) if d.environment == PROD else []
+                if [(r.date, r.amount) for r in owed] == [(t.date, t.amount) for t in terms]:  # y las mismas cuotas por cobrar de la venta
+                    for r, day in zip(owed, body.dates):
+                        r.date = day
+                for t, day in zip(terms, body.dates):
+                    t.date = day
+            _terms(terms, d.total, d.issued_at.date())
+        _sign(d, note, terms)
         d.status = PENDING
         db.commit()
     elif d.status not in (PENDING, SENDING):

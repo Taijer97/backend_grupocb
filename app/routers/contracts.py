@@ -32,19 +32,20 @@ from app.store_scope import store_scope
 from app.database import get_db
 from app.models import (
     Agreement, Category, Configuration, Contract, Credit, CreditAudit, CreditUnion, Customer, Discount, Employee, Installment,
-    InvUnit, InvUnitHistory, OrgLocation, Payment, PaymentMethod, Product, Sale, SaleDetail, Stock, StockMvt, Store, Ubigeo,
+    InvUnit, InvUnitHistory, OrgLocation, Payment, PaymentMethod, Product, Sale, SaleDetail, SaleInstallment, Stock, StockMvt, Store, Ubigeo,
     VoucherPack, Workcenter,
 )
 from app.routers import edocs
 from app.routers.credits import get_credit, get_sale, voucher
 from app.schemas import (
-    ApiList, ApiResponse, ContractIn, CreditNoteIn, CreditOut, CurrentPacksOut, CustomerOut, NamedOut, PaymentOptionsIn, RefinanceableOut, SaleIn, SaleOut,
+    ApiList, ApiResponse, ContractIn, CreditNoteIn, CreditOut, CurrentPacksOut, CustomerOut, NamedOut, PaymentOptionsIn, RefinanceableOut, SaleIn, SaleOut, SalePayIn,
 )
 from app.security import get_current_user
 from app.services.credits import credit_aggregates, debt_expr, installment_rows
 from app.permissions import UI, user_perms
 from app.realtime import realtime
 from app.services.deletions import DeletionRequestOut, ReasonIn, create_request, to_out as deletion_out
+from app.services import sale_terms
 from app.services.inventory import _audit, stock_out_sale
 
 router = APIRouter(tags=["registro de contratos"])
@@ -592,6 +593,7 @@ def create_sale(body: SaleIn, tasks: BackgroundTasks, db: Session = Depends(get_
                 scope: int | None = Depends(store_scope)):
     """Venta al contado, como el sistema anterior: sale tipo T (boleta) o I (factura) con subtotal 0 y
     total = suma de líneas, salida de stock por línea, equipos vendidos y un pago «SALE» por el total.
+    Una factura puede ser al crédito (``installments``): solo se registra como pagada la inicial y el resto queda por cobrar.
     Con ``electronic`` además emite los comprobantes electrónicos, uno por empresa (ver routers/edocs.py)."""
     bad = lambda m: HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, m)  # noqa: E731
     _own_store(body.store_id, scope)
@@ -642,12 +644,21 @@ def create_sale(body: SaleIn, tasks: BackgroundTasks, db: Session = Depends(get_
                      "description": (line.description or p.name2 or p.name).strip()[:128],
                      "price": line.price, "total": (line.price * line.quantity).quantize(CENT)})
     total = sum((r["total"] for r in rows), Decimal("0.00"))
+    if body.installments and body.voucher_type != "I":
+        raise bad("Solo las facturas se registran al crédito")
+    try:
+        sale_terms.check(body.installments, total, body.date)
+    except sale_terms.TermsError as e:
+        raise bad(str(e)) from None
+    initial = total - sum((i.amount for i in body.installments), Decimal("0.00"))
     emit: list[tuple] = []  # (punto, partes) de cada empresa
     if body.electronic:
         parts = edocs.origin.split(db, location.id, [edocs.origin.Line(n, r["product"].id, r["quantity"], [u.id for u in r["units"]]) for n, r in enumerate(rows)],
                                    {n: ln.issuer_id for n, ln in enumerate(body.lines) if ln.issuer_id})
         groups = edocs.by_issuer(parts, {n: r["description"] for n, r in enumerate(rows)})
         emit = sorted(((edocs.get_point(db, i, store.id), ps) for i, ps in groups.items()), key=lambda x: x[0].id)
+        if body.installments and len(emit) > 1:
+            raise bad("Al crédito, los productos deben ser de una sola empresa: registra una venta por cada una")
         for point, _ps in emit:
             if point.issuer.environment != edocs.PROD:
                 raise bad(f"{point.issuer.name} está en ambiente de pruebas: registra la venta con el número del talonario")
@@ -667,13 +678,17 @@ def create_sale(body: SaleIn, tasks: BackgroundTasks, db: Session = Depends(get_
     concepts_cat = db.scalar(select(Category.id).where(Category.name == CONCEPTS_CATEGORY))
     for r in rows:
         _write_line(db, sale, r, location, concepts_cat, user)
-    db.add(Payment(recorder_id=user.id, paymentmethod_id=method.id, customer_id=sale.customer_id, sale_id=sale.id,
-                   date=body.date, amount=total, note="SALE", add_by=by, upd_by=by, deleted=False))
+    if initial > 0:
+        db.add(Payment(recorder_id=user.id, paymentmethod_id=method.id, customer_id=sale.customer_id, sale_id=sale.id,
+                       date=body.date, amount=initial, note="SALE", add_by=by, upd_by=by, deleted=False))
+    if body.installments:
+        sale_terms.save(db, sale.id, body.installments)
     docs = []
     if emit:
         db.flush()
         lines = db.scalars(select(SaleDetail).where(SaleDetail.sale_id == sale.id).order_by(SaleDetail.id)).all()
-        docs = [edocs.issue(db, sale, [(lines[p.key], p.quantity, p.units) for p in ps], point, edocs.BOLETA if body.voucher_type == "T" else edocs.FACTURA, user)
+        docs = [edocs.issue(db, sale, [(lines[p.key], p.quantity, p.units) for p in ps], point, edocs.BOLETA if body.voucher_type == "T" else edocs.FACTURA, user,
+                            terms=body.installments)
                 for point, ps in emit]
         number = " y ".join(d.label for d in docs)
     try:
@@ -689,4 +704,49 @@ def create_sale(body: SaleIn, tasks: BackgroundTasks, db: Session = Depends(get_
                     screens=[UI["ventas"]], exclude=[user.id], link=f"/creditos/ventas?ver={sale.id}", tone="ok")
     for doc in docs:
         tasks.add_task(edocs.deliver, doc.id)  # después de responder: la venta no espera a SUNAT
+    return get_sale(sale.id, None, db, user)
+
+
+def _sale_quota(db: Session, sale_id: int, quota_id: int, scope: int | None) -> tuple[Sale, SaleInstallment]:
+    sale = db.scalar(select(Sale).where(Sale.id == sale_id, Sale.deleted.is_(False)))
+    if sale is None or not sale_terms.ready():
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Venta no encontrada")
+    _own_store(sale.store_id, scope)
+    # Bloqueada hasta el commit: dos personas no cobran la misma cuota
+    q = db.scalar(select(SaleInstallment).where(SaleInstallment.id == quota_id, SaleInstallment.sale_id == sale_id).with_for_update())
+    if q is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Cuota no encontrada: vuelve a abrir la venta")
+    return sale, q
+
+
+@router.post("/sales/{sale_id}/installments/{quota_id}/pay", response_model=ApiResponse[SaleOut], status_code=201)
+def pay_sale_quota(sale_id: int, quota_id: int, body: SalePayIn, db: Session = Depends(get_db), user: Employee = Depends(get_current_user),
+                   scope: int | None = Depends(store_scope)):
+    """Registra el cobro de una cuota completa de una factura al crédito."""
+    sale, q = _sale_quota(db, sale_id, quota_id, scope)
+    if q.payment_id is not None:
+        raise HTTPException(status.HTTP_409_CONFLICT, f"La cuota {q.num} ya está cobrada")
+    if not sale.date <= body.date <= date.today():
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "La fecha del cobro debe estar entre la fecha de la venta y hoy")
+    if db.get(PaymentMethod, body.paymentmethod_id) is None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Forma de pago no válida")
+    p = Payment(recorder_id=user.id, paymentmethod_id=body.paymentmethod_id, customer_id=sale.customer_id, sale_id=sale.id,
+                date=body.date, amount=q.amount, note="SALE", add_by=user.fullname, upd_by=user.fullname, deleted=False)
+    db.add(p)
+    db.flush()
+    q.payment_id = p.id
+    db.commit()
+    return get_sale(sale.id, None, db, user)
+
+
+@router.delete("/sales/{sale_id}/installments/{quota_id}/pay", response_model=ApiResponse[SaleOut])
+def undo_sale_quota(sale_id: int, quota_id: int, db: Session = Depends(get_db), user: Employee = Depends(get_current_user),
+                    scope: int | None = Depends(store_scope)):
+    """Deshace un cobro registrado por error: el pago queda anulado y la cuota vuelve a estar por cobrar."""
+    sale, q = _sale_quota(db, sale_id, quota_id, scope)
+    if q.payment_id is None:
+        raise HTTPException(status.HTTP_409_CONFLICT, f"La cuota {q.num} no está cobrada")
+    p = db.get(Payment, q.payment_id)
+    p.deleted, p.upd_by, q.payment_id = True, user.fullname, None
+    db.commit()
     return get_sale(sale.id, None, db, user)

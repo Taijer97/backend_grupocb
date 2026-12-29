@@ -502,6 +502,18 @@ class SaleSummaryOut(BaseModel):
     edoc_id: int | None = None  # comprobante electrónico de la venta
     edoc_status: str | None = None
     edoc_voided: bool = False  # anulado con nota de crédito o dado de baja
+    due_amount: Decimal = Decimal(0)  # factura al crédito: lo que falta cobrar
+    due_date: date_ | None = None  # y cuándo vence la cuota más antigua sin cobrar
+
+
+class SaleInstallmentOut(BaseModel):
+    id: int
+    num: int
+    date: date_
+    amount: Decimal
+    paid_date: date_ | None
+    paid_by: str | None
+    paid_method: str | None
 
 
 class SaleOut(SaleSummaryOut):
@@ -509,6 +521,7 @@ class SaleOut(SaleSummaryOut):
     cus_address: str | None
     note: str | None
     lines: list[CreditLineOut]
+    installments: list[SaleInstallmentOut] = []
 
 
 # ---------- Registro de contrato ----------
@@ -582,6 +595,13 @@ class SaleLineIn(ContractLineIn):
     issuer_id: int | None = None  # empresa que lo emite, solo si salió de almacenes de varias
 
 
+class SalePayIn(BaseModel):
+    """Cobro de una cuota de una factura al crédito."""
+
+    date: date_
+    paymentmethod_id: int
+
+
 class SaleIn(BaseModel):
     voucher_type: Literal["T", "I"]  # T = boleta, I = factura
     store_id: int
@@ -598,6 +618,7 @@ class SaleIn(BaseModel):
     salesman_id: int | None = None
     note: str | None = None
     lines: list[SaleLineIn] = Field(min_length=1)
+    installments: list[InstallmentIn] = Field([], max_length=60)  # factura al crédito: lo que queda por cobrar; vacío, al contado
 
 
 class CurrentPacksOut(BaseModel):

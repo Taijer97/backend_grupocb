@@ -10,7 +10,7 @@ from app.store_scope import check_store, scoped, store_scope
 from app.database import get_db
 from app.excel import plain
 from app.models import (
-    Agreement, Credit, CreditUnion, Customer, EDoc, Employee, InvUnit, InvUnitIdentifier, Installment, Payment, PaymentMethod, Sale, SaleDetail,
+    Agreement, Credit, CreditUnion, Customer, EDoc, Employee, InvUnit, InvUnitIdentifier, Installment, Payment, PaymentMethod, Sale, SaleDetail, SaleInstallment,
     Store, UnitTrackingTemplateLine,
 )
 from app.schemas import (
@@ -19,7 +19,7 @@ from app.schemas import (
 )
 from app.security import get_current_user
 from app.config import get_settings
-from app.services import edoc_notes, emission
+from app.services import edoc_notes, emission, sale_terms
 from app.services.deletions import pending_out
 from app.services.credits import (
     credit_aggregates, debt_expr, installment_rows, overdue_exists, sort_aggregates, status_of, with_aggregates,
@@ -568,6 +568,7 @@ class SaleColumnFilters:
     paid_amount_max: Decimal | None = None
     add_from: date | None = Query(None, description="Registrado desde")
     add_to: date | None = Query(None, description="Registrado hasta")
+    due: str | None = Query(None, pattern="^(PENDIENTE|VENCIDA)$", description="Facturas al crédito por cobrar, o con una cuota vencida")
 
 
 NO_NUMBER = voucher(None, None)
@@ -639,6 +640,13 @@ def _sale_filters(q, store_id, voucher_type, date_from, date_to, f: SaleColumnFi
         stmt = stmt.where(Sale.add_time >= datetime.combine(f.add_from, time.min))
     if f.add_to:
         stmt = stmt.where(Sale.add_time < datetime.combine(f.add_to + timedelta(days=1), time.min))
+    if f.due:
+        if sale_terms.ready():
+            S = SaleInstallment
+            late = [S.date < date.today()] if f.due == "VENCIDA" else []
+            stmt = stmt.where(Sale.id.in_(select(S.sale_id).where(S.payment_id.is_(None), *late)))
+        else:
+            stmt = stmt.where(literal(False))
     if f.paid_amount_min is not None or f.paid_amount_max is not None:
         paid = _sale_paid()
         stmt = stmt.outerjoin(paid, paid.c.sid == Sale.id)
@@ -708,6 +716,8 @@ def _sale_rows(db: Session, stmt, joined: bool = False) -> dict[int, dict]:
             label = " y ".join(f"{d.series}-{d.number:06d}" for d in own)
             worst = min(own, key=lambda d: EDOC_ATTENTION.index(d.status))  # el que necesita atención, si hay alguno
             r.update(number=label, voucher=f"{VOUCHER_TYPES[r['voucher_type']]} {label}", edoc_id=worst.id, edoc_status=worst.status, edoc_voided=not all(d.standing for d in own))
+    for sale_id, (left, day) in sale_terms.due(db, [i for i, r in out.items() if r["voucher_type"] == "I"]).items():
+        out[sale_id].update(due_amount=left, due_date=day)
     return out
 
 
@@ -738,7 +748,7 @@ _SALE_EXPORT_COLS = [
     ("ID", "id", 8), ("Fecha", "date", 11), ("Tipo", "voucher_type", 10), ("Comprobante", "number", 12),
     ("DNI/RUC", "cus_idn", 12), ("Cliente", "cus_name", 38), ("Tienda", "store_name", 22),
     ("Forma de pago", "paymentmethod", 14), ("Subtotal", "subtotal", 11), ("Recargo", "charge", 10),
-    ("Descuento", "discount", 10), ("Total", "total", 12), ("Cobrado", "paid_amount", 12), ("Crédito", "credit_id", 9),
+    ("Descuento", "discount", 10), ("Total", "total", 12), ("Cobrado", "paid_amount", 12), ("Por cobrar", "due_amount", 12), ("Crédito", "credit_id", 9),
     ("Vendedor", "salesman", 28), ("Registro", "add_time", 17), ("Registrado por", "add_by", 24),
 ]
 
@@ -771,7 +781,7 @@ def export_sales(
     by_id = _sale_rows(db, base, joined=True)
     wb = Workbook(write_only=True)
     ws = wb.create_sheet("Ventas")
-    money_cols = {"subtotal", "charge", "discount", "total", "paid_amount"}
+    money_cols = {"subtotal", "charge", "discount", "total", "paid_amount", "due_amount"}
     formats = ["#,##0.00" if k in money_cols else "dd/mm/yyyy" if k == "date" else "dd/mm/yyyy hh:mm" if k == "add_time" else None
                for _h, k, _w in _SALE_EXPORT_COLS]
     for idx, (_h, _k, width) in enumerate(_SALE_EXPORT_COLS, start=1):
@@ -788,7 +798,7 @@ def export_sales(
     for r in (by_id[i] for i in ids if i in by_id):
         row = []
         for (_h, key, _w), fmt in zip(_SALE_EXPORT_COLS, formats):
-            v = r[key]
+            v = r.get(key)
             if key == "voucher_type":
                 v = VOUCHER_TYPES.get(v, v)
             elif isinstance(v, Decimal):
@@ -818,4 +828,4 @@ def get_sale(sale_id: int, scope: int | None = Depends(store_scope),
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Venta no encontrada")
     check_store(s.store_id, scope, "venta")
     summary = _sale_rows(db, select(Sale).where(Sale.id == sale_id))[sale_id]
-    return ApiResponse(data=SaleOut(**summary, store_id=s.store_id, cus_address=s.cus_address, note=s.note, lines=_lines(db, s)))
+    return ApiResponse(data=SaleOut(**summary, store_id=s.store_id, cus_address=s.cus_address, note=s.note, lines=_lines(db, s), installments=sale_terms.detail(db, s.id)))

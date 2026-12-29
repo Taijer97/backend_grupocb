@@ -51,6 +51,8 @@ OTHER = "Otros"
 TITLES = {
     ("POST", "/api/contracts"): ("add", "Registró un contrato"),
     ("POST", "/api/sales"): ("add", "Registró una venta"),
+    ("POST", "/api/sales/{id}/installments/{id}/pay"): ("add", "Cobró una cuota de una factura al crédito"),
+    ("DELETE", "/api/sales/{id}/installments/{id}/pay"): ("delete", "Deshizo el cobro de una cuota de una factura"),
     ("POST", "/api/edocs/emit"): ("add", "Emitió un comprobante electrónico"),
     ("POST", "/api/edocs/{id}/send"): ("edit", "Envió un comprobante a SUNAT"),
     ("POST", "/api/edocs/{id}/notes"): ("add", "Emitió una nota de crédito o débito"),

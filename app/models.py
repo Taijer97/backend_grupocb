@@ -1396,6 +1396,31 @@ class EDocNote(Base):
     reason: Mapped[str] = mapped_column(String(250))
 
 
+class EDocInstallment(Base):
+    """Cuota de una factura al crédito, como se informó a SUNAT (services/sale_terms.py). Sin cuotas: al contado."""
+
+    __tablename__ = "edoc_installment"
+
+    edoc_id: Mapped[int] = mapped_column("id_edoc", ForeignKey("edoc.id", ondelete="CASCADE"), primary_key=True, autoincrement=False)
+    num: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    date: Mapped[date_] = mapped_column(Date)
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+
+
+class SaleInstallment(Base):
+    """Cuota por cobrar de una venta con factura al crédito. ``payment_id``: su cobro, o None si falta."""
+
+    __tablename__ = "sale_installment"
+    __table_args__ = (UniqueConstraint("id_sale", "num", name="uq_sale_installment"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    sale_id: Mapped[int] = mapped_column("id_sale", ForeignKey("sale.id_sale"))
+    num: Mapped[int] = mapped_column(Integer)
+    date: Mapped[date_] = mapped_column(Date)
+    amount: Mapped[Decimal] = mapped_column(Numeric(9, 2))
+    payment_id: Mapped[int | None] = mapped_column("id_payment", ForeignKey("payment.id_payment"), index=True)
+
+
 class EDocVoid(Base):
     """Baja de un comprobante ante SUNAT (services/edoc_voids.py). Solo ACEPTADO lo deja sin efecto."""
 

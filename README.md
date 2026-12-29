@@ -113,6 +113,7 @@ Saca un respaldo antes y aplica los archivos en este orden:
 | 18 | `2026-12-28_notas_electronicas.sql` | Notas de crédito y débito electrónicas (va **después** de emisión electrónica) |
 | 19 | `2026-12-28_notas_sobre_unify.sql` | Notas sobre los comprobantes importados de Unify (va **después** del 16 y del 18; una sola vez) |
 | 20 | `2026-12-28_comunicacion_baja.sql` | Baja de comprobantes ante SUNAT (va **después** del 19) |
+| 21 | `2026-12-29_facturas_al_credito.sql` | Facturas al crédito: cuotas por cobrar de la venta y las informadas a SUNAT |
 
 Los archivos 9, 10 y 11 se ejecutan una sola vez: si se repiten, dan error porque el índice o la columna ya existe.
 
@@ -201,6 +202,8 @@ Control en Créditos ([`services/emission.py`](app/services/emission.py)): cada 
 
 Notas de crédito y débito ([`services/edoc_notes.py`](app/services/edoc_notes.py)): se emiten desde una boleta o factura ya aceptada por SUNAT, con su misma serie y numeración propia, o desde una importada de Unify (con la serie del punto de emisión; cuentan las notas que ya tenía en Unify). No cambian la venta, las cuotas ni el stock. Si la nota es de anulación o de error en el RUC y SUNAT la acepta, los productos se pueden emitir otra vez.
 
+Facturas al crédito ([`services/sale_terms.py`](app/services/sale_terms.py)): lo que el cliente paga al comprar se registra como cobrado y el resto queda en cuotas de la venta, que se cobran una por una. La factura informa a SUNAT el monto pendiente y cada cuota con su vencimiento.
+
 Baja de comprobantes ([`services/edoc_voids.py`](app/services/edoc_voids.py)): para los emitidos por error que no se entregaron, hasta 7 días después de emitirlos. Las facturas y sus notas van en una comunicación de baja; las boletas y las suyas, en un resumen diario. SUNAT responde con un ticket que se consulta solo. Al aceptarse, los productos se pueden emitir otra vez.
 
 Para producción, copia en la carpeta de `SUNAT_DIR` dos archivos por empresa. No se suben a Git ni se cargan desde la aplicación:
@@ -222,5 +225,5 @@ Los envíos reales que SUNAT no respondió se reintentan solos cada 10 minutos. 
 
 ## Pendiente
 
-- Ventas al crédito en facturas electrónicas (hoy se emiten al contado).
+- Cobros parciales de una cuota de factura y la nota de crédito por cambio de fechas de pago (motivo 13).
 - El TXT de «Periodos de pago» tiene un formato provisional: falta ajustarlo con un archivo real de la UGEL (`_txt` en `app/routers/deductions.py`).

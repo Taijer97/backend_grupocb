@@ -128,6 +128,8 @@ RULES: dict[tuple[str, str], tuple[tuple[int, ...], str]] = {
     ("GET", "/api/credit-evaluations"): ((UI["creditos"], UI["contrato"]), "view"),
     ("GET", "/api/credit-evaluations/{evaluation_id}"): ((UI["creditos"], UI["contrato"]), "view"),
     ("POST", "/api/sales"): ((UI["venta_boleta"], UI["venta_factura"]), "add"),
+    ("POST", "/api/sales/{sale_id}/installments/{quota_id}/pay"): ((UI["venta_factura"],), "add"),
+    ("DELETE", "/api/sales/{sale_id}/installments/{quota_id}/pay"): ((UI["venta_factura"],), "delete"),
     # Emisión electrónica
     ("POST", "/api/edocs/emit"): ((UI["boleta"], UI["factura"]), "add"),
     ("POST", "/api/edocs/{doc_id}/send"): ((UI["boleta"], UI["factura"], UI["comprobantes"]), "add"),
