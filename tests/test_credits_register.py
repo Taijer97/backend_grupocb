@@ -1,5 +1,6 @@
 """Registro de contratos. Corre después de test_credits.py (que cuenta los créditos del seed)."""
 
+from calendar import monthrange
 from datetime import date
 
 from app.database import SessionLocal
@@ -44,7 +45,7 @@ def _months(n):
     out = []
     for k in range(n):
         y, m = divmod(d.month - 1 + k, 12)
-        out.append(date(d.year + y, m + 1, min(d.day, 28)).isoformat())
+        out.append(date(d.year + y, m + 1, min(d.day, monthrange(d.year + y, m + 1)[1])).isoformat())
     return out
 
 
